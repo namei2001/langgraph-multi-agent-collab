@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "LangGraph 多模型协作",
+    "description": "把任务交给 Gemini→GPT→DeepSeek 协作链路，并在执行任何代码前停下来等你决策。用 langgraph_collab_submit 发起任务，工具结果里会带回计划、GPT 审核问题与推荐动作；再用 langgraph_collab_approve 决策：approve 放行执行，revise_partial 保留方向只调步骤，replan_full 推翻方向重新规划。修复轮次耗尽时同一个工具接受 retry_more 或 stop。另有两个配置工具：langgraph_collab_get_models 查看三个角色各用哪个模型（只报环境变量名与是否就绪，不返回密钥），langgraph_collab_set_model 按角色切换，改完写回 config.yaml 并热生效，无需重启。需要先启动 Python 后端（在 backend 目录执行 uvicorn server:app），并用 endpoint 配置指向它，默认 http://127.0.0.1:8000。"
+  }
+}

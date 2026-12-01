@@ -1,0 +1,431 @@
+/**
+ * Host half of the LangGraph collaboration bundle.
+ *
+ * Exposes the Python FastAPI service (Gemini plan → GPT review → human approval →
+ * DeepSeek execute → GPT refine → DeepSeek fix) as four Agent tools:
+ *
+ * - `langgraph_collab_submit` starts a run and returns either the finished
+ *   artifact or the approval payload that the run stopped on.
+ * - `langgraph_collab_approve` resumes that run with a staged decision.
+ * - `langgraph_collab_get_models` reports which model each role currently uses.
+ * - `langgraph_collab_set_model` switches one role's model and hot-reloads it.
+ *
+ * All tools talk to the backend over HTTP so this bundle needs no dependency on
+ * DSH packages and no child process of its own.
+ */
+
+/** Which HTTP endpoints the tools call. */
+const ENDPOINTS = {
+  submit: '/submit',
+  approve: '/approve',
+  models: '/config/models',
+}
+
+/** Human-readable stage names; unknown stages fall back to the raw id. */
+const STAGE_LABELS = {
+  gemini_plan: 'Gemini 规划',
+  gpt_review: 'GPT 审核',
+  human_approval: '人工审批',
+  deepseek_execute: 'DeepSeek 执行',
+  gpt_refine: 'GPT 优化',
+  deepseek_fix: 'DeepSeek 修复',
+  human_escalation: '人工介入（归因挂起）',
+}
+
+/**
+ * Canonical output for both tools: a small envelope plus the backend payload.
+ *
+ * `data` carries the untouched response body so the Agent can read fields the
+ * summary does not mention (plan steps, review issues, the final artifact).
+ */
+const RESULT_SCHEMA = {
+  type: 'object',
+  properties: {
+    ok: { type: 'boolean', description: 'Whether the backend accepted the request.' },
+    status: {
+      type: 'string',
+      description:
+        'done, pending_approval, models, updated, or error. `models` is a configuration snapshot, `updated` is a finished model switch.',
+    },
+    summary: { type: 'string', description: 'One-paragraph human-readable outcome.' },
+    data: { type: 'object', description: 'Verbatim JSON body returned by the backend.' },
+  },
+  required: ['ok', 'status', 'summary'],
+  additionalProperties: false,
+}
+
+/** Render the canonical envelope as the text the model reads. */
+function renderResult(_args, value) {
+  const summary = typeof value?.summary === 'string' ? value.summary : ''
+  const status = typeof value?.status === 'string' ? value.status : 'unknown'
+  return [{ type: 'text', text: `[${status}] ${summary}`.trim() }]
+}
+
+/** Join the configured base URL with one endpoint path. */
+function endpointUrl(config, path) {
+  const base = String(config?.endpoint ?? 'http://127.0.0.1:8000').replace(/\/+$/, '')
+  return base + path
+}
+
+/** Render a plan step list into one line per step. */
+function describeSteps(plan) {
+  const steps = Array.isArray(plan?.steps) ? plan.steps : []
+  return steps.map((step) => {
+    const id = step?.step_id ?? '?'
+    const text = step?.step ?? ''
+    return `  - ${id}: ${text}`
+  })
+}
+
+/** Turn one interrupt payload into the text the user must decide on. */
+function describePending(payload) {
+  const stage = payload?.stage
+  const label = STAGE_LABELS[stage] ?? stage ?? '未知阶段'
+  const lines = [`流程停在「${label}」，需要人工决策。`]
+
+  if (stage === 'human_approval') {
+    const plan = payload.plan ?? {}
+    const review = payload.review ?? {}
+    lines.push(`计划 v${plan.version ?? '?'}：${plan.goal ?? ''}`)
+    if (plan.approach) lines.push(`方案：${plan.approach}`)
+    const steps = describeSteps(plan)
+    if (steps.length) lines.push('步骤：', ...steps)
+    const acceptance = Array.isArray(plan.acceptance) ? plan.acceptance : []
+    if (acceptance.length) lines.push(`验收：${acceptance.join('；')}`)
+    lines.push(
+      `GPT 审核：${review.approved ? '通过' : '未通过'}（revision_scope=${review.revision_scope ?? '?'}）${review.summary ? ` — ${review.summary}` : ''}`,
+    )
+    const issues = Array.isArray(review.issues) ? review.issues : []
+    for (const issue of issues) {
+      lines.push(
+        `  · [${issue?.severity ?? '?'}/${issue?.scope ?? '?'}] ${issue?.problem ?? ''} → ${issue?.suggestion ?? ''}`,
+      )
+    }
+    lines.push(`推荐动作：${payload.recommended_action ?? 'approve'}`)
+  } else if (stage === 'human_escalation') {
+    // 复核判定「原始输入缺关键前提」：自动返工救不回来，只能人来补前提或改方向。
+    lines.push('复核判定问题出在输入而不是执行：自动返工救不回来，需要人工决策。')
+    if (payload.error_type) lines.push(`归因：${payload.error_type}`)
+    if (payload.reason) lines.push(`核心问题：${payload.reason}`)
+    if (payload.actionable_feedback) lines.push(`建议指令：${payload.actionable_feedback}`)
+    lines.push(`已复核 ${payload.review_rounds ?? '?'} 轮，执行返工 ${payload.iterations ?? '?'} 次。`)
+    lines.push(
+      '可选动作：replan（补充前提后由规划层重做方案，可传 plan_mode）或 stop（终止交付）。',
+    )
+  } else if (stage === 'gpt_refine') {
+    lines.push(`修复已达上限（${payload.iterations ?? '?'} 次），仍有未消化的报错。`)
+    if (payload.error) lines.push(`最新报错：${payload.error}`)
+    lines.push('可选动作：retry_more（追加修复轮次）或 stop（终止交付）。')
+  }
+
+  lines.push('确认后用 langgraph_collab_approve 提交决策。')
+  return lines.join('\n')
+}
+
+/** Compose a readable summary for a finished run. */
+function describeDone(body) {
+  const report = body?.report ?? {}
+  const lines = ['协作链路已完成。']
+  const artifact = typeof body?.result === 'string' ? body.result : ''
+  if (artifact) {
+    const preview = artifact.length > 1200 ? `${artifact.slice(0, 1200)}\n…（已截断，完整产物见 data.result）` : artifact
+    lines.push('产物：', preview)
+  }
+  if (report.verification_passed === false) lines.push('注意：修复自检未通过。')
+  if (typeof report.remaining_errors === 'string' && report.remaining_errors.trim()) {
+    lines.push(`残留报错：${report.remaining_errors}`)
+  }
+  return lines.join('\n')
+}
+
+/** Human-readable provider names; unknown providers fall back to the raw id. */
+const PROVIDER_LABELS = {
+  google: 'Google',
+  openai: 'OpenAI 兼容',
+  deepseek: 'DeepSeek',
+}
+
+/** Render one role's configuration on one line plus an indented detail block. */
+function describeRole(role, view) {
+  const provider = PROVIDER_LABELS[view?.provider] ?? view?.provider ?? '?'
+  const name = view?.name ?? '?'
+  const lines = [`- ${role}: ${name}（${provider}）`]
+  if (view?.base_url) lines.push(`    端点：${view.base_url}`)
+  if (view?.max_tokens != null) lines.push(`    max_tokens：${view.max_tokens}，temperature：${view.temperature ?? '?'}`)
+  const envName = view?.api_key_env ?? '?'
+  lines.push(
+    view?.key_configured
+      ? `    密钥：已就绪（${envName}）`
+      : `    密钥：未就绪（缺环境变量 ${envName}，该角色调用会报「模型未配置」）`,
+  )
+  return lines
+}
+
+/** Compose a readable summary of the whole model configuration. */
+function describeModels(snapshot) {
+  const workflow = snapshot?.workflow ?? {}
+  const roles = snapshot?.roles ?? {}
+  const lines = ['当前模型配置：']
+  for (const role of ['gemini', 'gpt', 'deepseek']) {
+    if (roles[role]) lines.push(...describeRole(role, roles[role]))
+  }
+  lines.push(
+    `规划上限 ${workflow.max_plan_iterations ?? '?'} 次、修复上限 ${workflow.max_iterations ?? '?'} 次。`,
+  )
+  if (snapshot?.config_path) lines.push(`配置文件：${snapshot.config_path}`)
+  const missing = Object.entries(roles)
+    .filter(([, view]) => view && view.key_configured === false)
+    .map(([role, view]) => `${role}(${view.api_key_env})`)
+  if (missing.length) lines.push(`未就绪的角色：${missing.join('、')}`)
+  lines.push('切换用 langgraph_collab_set_model，改完立即生效，无需重启服务。')
+  return lines.join('\n')
+}
+
+/** Compose a readable summary of one successful model switch. */
+function describeModelUpdate(body) {
+  const role = body?.role ?? '?'
+  const changed = Array.isArray(body?.changed_fields) ? body.changed_fields : []
+  const view = body?.models?.roles?.[role] ?? {}
+  const lines = [`已切换角色 ${role} 的模型。`]
+  if (changed.length) lines.push(`改动字段：${changed.join('、')}`)
+  lines.push(...describeRole(role, view))
+  lines.push(
+    body?.hot_reloaded
+      ? '已热生效：后续新提交的 /submit 立即使用新配置（无需重启）。'
+      : '配置已写入，但热生效状态未知，请检查后端日志。',
+  )
+  const warnings = Array.isArray(body?.warnings) ? body.warnings : []
+  for (const warning of warnings) lines.push(`注意：${warning}`)
+  return lines.join('\n')
+}
+
+/**
+ * POST one JSON body and normalize the response into the canonical envelope.
+ *
+ * Backend failures are reported as data rather than thrown away, so the Agent can
+ * see the status code and the backend's own message (for example which API key is
+ * missing) instead of only "request failed".
+ */
+async function requestJson(method, url, body, signal, fallbackStatus = 'done') {
+  const init = { method, headers: { 'content-type': 'application/json' }, signal }
+  if (body !== undefined) init.body = JSON.stringify(body)
+  let response
+  try {
+    response = await fetch(url, init)
+  } catch (error) {
+    return {
+      ok: false,
+      status: 'error',
+      summary: `请求 ${url} 失败：${error?.message ?? String(error)}。请确认协作后端已在运行（uvicorn server:app）。`,
+      data: {},
+    }
+  }
+
+  const text = await response.text()
+  let parsed
+  try {
+    parsed = text ? JSON.parse(text) : {}
+  } catch {
+    parsed = { raw: text }
+  }
+  const data = parsed && typeof parsed === 'object' ? parsed : { value: parsed }
+
+  if (!response.ok) {
+    const detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data)
+    return {
+      ok: false,
+      status: 'error',
+      summary: `后端返回 ${response.status}：${detail}`,
+      data,
+    }
+  }
+  return { ok: true, status: typeof data.status === 'string' ? data.status : fallbackStatus, data }
+}
+
+/** POST one JSON body (kept as a thin alias so existing calls read naturally). */
+function postJson(url, body, signal) {
+  return requestJson('POST', url, body, signal)
+}
+
+/** Decide what to say about one successful backend response. */
+function summarizeSuccess(status, data) {
+  if (status === 'pending_approval') {
+    const payload = data?.payload ?? (Array.isArray(data?.payloads) ? data.payloads[0] : undefined) ?? {}
+    return describePending(payload)
+  }
+  if (status === 'done') return describeDone(data)
+  return JSON.stringify(data)
+}
+
+export const inject = ['tools']
+
+export function apply(ctx, config) {
+  ctx.tools.register({
+    name: 'langgraph_collab_submit',
+    description:
+      'Hand a task to the Gemini→GPT→DeepSeek collaboration chain. The run prepares a plan, has it reviewed, then stops for human approval; the returned summary shows the plan, the review issues and the recommended decision. Approve it with langgraph_collab_approve.',
+    parameters: {
+      type: 'object',
+      properties: {
+        thread_id: {
+          type: 'string',
+          description: 'Unique id for this task; reuse it when approving or resuming later.',
+        },
+        message: { type: 'string', description: 'What the task should accomplish.' },
+      },
+      required: ['thread_id', 'message'],
+      additionalProperties: false,
+    },
+    output: { schema: RESULT_SCHEMA, render: renderResult },
+    async execute(args, exec) {
+      const result = await postJson(
+        endpointUrl(config, ENDPOINTS.submit),
+        { thread_id: args.thread_id, message: args.message },
+        exec?.signal,
+      )
+      if (!result.ok) return result
+      return { ...result, summary: summarizeSuccess(result.status, result.data) }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'langgraph_collab_approve',
+    description:
+      'Resume a collaboration run that is waiting for a decision. Use approve to execute the plan as-is, revise_partial when the direction is right but steps need adjustment, replan_full when the technical path is wrong. When the run stops on stage human_escalation (the reviewer attributed the failure to the input rather than the execution), answer with replan to have the planner redo the approach, or stop to end the run. When it reports that fix attempts are exhausted, use retry_more or stop instead.',
+    parameters: {
+      type: 'object',
+      properties: {
+        thread_id: { type: 'string', description: 'The thread_id returned by langgraph_collab_submit.' },
+        action: {
+          type: 'string',
+          enum: ['approve', 'revise_partial', 'replan_full', 'retry_more', 'stop', 'replan', 'retry'],
+          description:
+            'approve runs the plan; revise_partial keeps the direction and adjusts steps; replan_full discards the direction and replans; retry_more adds fix rounds after the limit; stop ends the run; replan (human_escalation only) redoes the plan after you supply the missing input; retry (human_escalation only) re-runs the current plan without replanning.',
+        },
+        comment: {
+          type: 'string',
+          description:
+            'Why this decision was made and what to change. revise_partial and replan_full require it. For retry_more, a number of extra rounds is read from extra_retries.',
+        },
+        extra_retries: {
+          type: 'number',
+          description: 'With retry_more, how many extra fix rounds to allow. Defaults to 1.',
+        },
+        plan_mode: {
+          type: 'string',
+          enum: ['partial', 'full'],
+          description:
+            'With replan on a human_escalation stop: partial adjusts the existing approach, full discards it and reworks the technical path. Defaults to partial.',
+        },
+      },
+      required: ['thread_id', 'action'],
+      additionalProperties: false,
+    },
+    output: { schema: RESULT_SCHEMA, render: renderResult },
+    async execute(args, exec) {
+      const body = { thread_id: args.thread_id, action: args.action, comment: args.comment ?? '' }
+      if (typeof args.extra_retries === 'number') body.extra_retries = args.extra_retries
+      if (typeof args.plan_mode === 'string') body.plan_mode = args.plan_mode
+      const result = await postJson(endpointUrl(config, ENDPOINTS.approve), body, exec?.signal)
+      if (!result.ok) return result
+      return { ...result, summary: summarizeSuccess(result.status, result.data) }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'langgraph_collab_get_models',
+    description:
+      'Show which model each role of the collaboration chain currently uses (provider, model name, endpoint, token budget) and whether its API key is available. Never returns key material, only the environment variable name and whether it is set.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      required: [],
+      additionalProperties: false,
+    },
+    output: { schema: RESULT_SCHEMA, render: renderResult },
+    async execute(_args, exec) {
+      const result = await requestJson(
+        'GET',
+        endpointUrl(config, ENDPOINTS.models),
+        undefined,
+        exec?.signal,
+        'models',
+      )
+      if (!result.ok) return result
+      return { ...result, summary: describeModels(result.data) }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'langgraph_collab_set_model',
+    description:
+      'Switch one role of the collaboration chain to a different model. The backend writes the change into config.yaml and hot-reloads the graph, so later submissions use it without restarting the service. Provide at least one field to change.',
+    parameters: {
+      type: 'object',
+      properties: {
+        role: {
+          type: 'string',
+          enum: ['gemini', 'gpt', 'deepseek'],
+          description: 'Which role to switch: gemini plans, gpt reviews/refines, deepseek executes/fixes.',
+        },
+        name: {
+          type: 'string',
+          description: 'Model id understood by the provider, for example gemini-4-carbon or deepseek-flash.',
+        },
+        provider: {
+          type: 'string',
+          enum: ['google', 'openai', 'deepseek'],
+          description: 'Transport to use. `openai` covers any OpenAI-compatible gateway via base_url.',
+        },
+        base_url: {
+          type: 'string',
+          description: 'API base URL for OpenAI-compatible gateways. Empty string removes it and falls back to the default.',
+        },
+        api_key_env: {
+          type: 'string',
+          description:
+            'Environment variable holding this role\'s API key. Empty string removes it and falls back to the role default.',
+        },
+        temperature: {
+          type: 'number',
+          description: 'Sampling temperature between 0 and 2.',
+        },
+        max_tokens: {
+          type: 'integer',
+          description:
+            'Output token budget. Reasoning models share it with their thinking, so keep it at 32768 or higher (below 4096 the backend returns a risk warning).',
+        },
+      },
+      required: ['role'],
+      additionalProperties: false,
+    },
+    output: { schema: RESULT_SCHEMA, render: renderResult },
+    async execute(args, exec) {
+      const body = { role: args.role }
+      for (const field of ['name', 'provider', 'base_url', 'api_key_env']) {
+        if (typeof args[field] === 'string') body[field] = args[field]
+      }
+      for (const field of ['temperature', 'max_tokens']) {
+        if (typeof args[field] === 'number') body[field] = args[field]
+      }
+      if (Object.keys(body).length === 1) {
+        return {
+          ok: false,
+          status: 'error',
+          summary:
+            '至少需要一个要修改的字段（name/provider/base_url/api_key_env/temperature/max_tokens）。只给 role 不会改动任何配置。',
+          data: {},
+        }
+      }
+      const result = await requestJson(
+        'PATCH',
+        endpointUrl(config, ENDPOINTS.models),
+        body,
+        exec?.signal,
+        'updated',
+      )
+      if (!result.ok) return result
+      return { ...result, summary: describeModelUpdate(result.data) }
+    },
+  })
+}

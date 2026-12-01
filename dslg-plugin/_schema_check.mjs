@@ -1,0 +1,72 @@
+// 用 DSH 自己的校验函数验证插件声明的 schema，避免"装上才发现 schema 不合法"。
+//
+// 这里 import 的是安装目录里真实的 dsh-tools 构建产物（不是替身），
+// 所以 assertSupportedJsonSchema 的判断与运行时一致。
+// 注意：源码 src/*.ts 不能直接 import（node 拒绝 node_modules 下的类型剥离），
+// 必须走 package 的 lib 产物。
+//
+// 关于 defineTool：它是宿主给"作者友好写法"用的入口，parameters 收的是
+// value-schema DSL（`{ 字段: { type, required: true } }`），不是 JSON Schema；
+// 而 tools.register 收的是 JSON Schema，本插件按 register 的形态写，所以
+// defineTool 这条路必然报 `parameters.type must be a value schema object`。
+// 那是写法差异，不是缺陷 —— 因此这里只做信息性提示，不计入失败。
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const installDir = process.env.DSH_INSTALL_DIR
+if (!installDir) {
+  console.error('缺少 DSH_INSTALL_DIR 环境变量')
+  process.exit(2)
+}
+const toolsLib = path.join(installDir, '..', 'dsh-tools', 'lib', 'index.js')
+const { assertSupportedJsonSchema } = await import(pathToFileURL(toolsLib).href)
+
+const { apply } = await import('./index.js')
+
+const defs = []
+apply({ tools: { register: (d) => { defs.push(d); return () => {} } } }, { endpoint: 'http://127.0.0.1:8010' })
+
+let failures = 0
+const check = (name, fn) => {
+  try {
+    fn()
+    console.log(`PASS ${name}`)
+  } catch (error) {
+    failures += 1
+    console.log(`FAIL ${name} — ${error?.message ?? error}`)
+  }
+}
+
+console.log(`注册了 ${defs.length} 个工具`)
+for (const def of defs) {
+  check(`${def.name}: output.schema 合法`, () => assertSupportedJsonSchema(def.output.schema))
+  check(`${def.name}: parameters 合法`, () => assertSupportedJsonSchema(def.parameters))
+  check(`${def.name}: output.render 是函数`, () => {
+    if (typeof def.output.render !== 'function') throw new Error('缺少 render')
+  })
+  check(`${def.name}: execute 是函数`, () => {
+    if (typeof def.execute !== 'function') throw new Error('缺少 execute')
+  })
+  check(`${def.name}: 有 description`, () => {
+    if (typeof def.description !== 'string' || !def.description.trim()) throw new Error('缺少 description')
+  })
+  // 必填项必须和 properties 对齐，否则模型传参会被运行时拒绝。
+  check(`${def.name}: required 都在 properties 里`, () => {
+    const props = def.parameters?.properties ?? {}
+    for (const key of def.parameters?.required ?? []) {
+      if (!(key in props)) throw new Error(`required 里的 ${key} 不在 properties 中`)
+    }
+  })
+  // defineTool 走的是另一套 DSL，这里只确认它"确实拒绝 JSON Schema 形态"，
+  // 以免将来某次升级把两条路悄悄合并而我们没察觉。
+  try {
+    const { defineTool } = await import(pathToFileURL(toolsLib).href)
+    defineTool({ name: def.name, description: def.description, parameters: def.parameters, output: def.output, execute: def.execute })
+    console.log(`INFO ${def.name}: defineTool 也接受了 JSON Schema 形态（DSH 可能已合并两套 DSL）`)
+  } catch (error) {
+    console.log(`INFO ${def.name}: defineTool 走 value-schema DSL，必然拒绝 JSON Schema 形态（预期）`)
+  }
+}
+
+console.log(failures === 0 ? '\n全部通过' : `\n${failures} 项失败`)
+process.exit(failures === 0 ? 0 : 1)

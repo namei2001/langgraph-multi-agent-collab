@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "LangGraph collaboration",
+    "description": "Runs a task through the Gemini→GPT→DeepSeek collaboration chain and pauses for your decision before any code is executed. Start a run with langgraph_collab_submit; the plan, the GPT review issues and the recommended decision come back in the tool result. Then decide with langgraph_collab_approve: approve executes the plan, revise_partial keeps the direction but adjusts steps, replan_full discards the direction and replans. When fix rounds run out the same tool accepts retry_more or stop. Two tools cover model configuration: langgraph_collab_get_models reports which model each role uses (only the environment variable name and whether it is set, never key material), and langgraph_collab_set_model switches one role, writing the change into config.yaml and hot-reloading it without a restart. Requires the Python backend to be running (uvicorn server:app in the backend directory); point the bundle at it with the endpoint setting, default http://127.0.0.1:8000."
+  }
+}

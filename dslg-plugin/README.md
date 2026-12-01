@@ -1,0 +1,160 @@
+# LangGraph 多模型协作（DSH 插件）
+
+把 Gemini→GPT→DeepSeek 协作服务包装成四个 Agent 工具：先规划、再审核、停在人工审批，
+决策之后才真正执行代码；执行结果由 GPT 复核并按归因自动分流（执行层偏差 → DeepSeek 修复、
+方案层缺陷 → 重规划跳过审核+审批自动返工、前提缺失 → 人工挂起），收敛后交付；
+此外还能查看与在线切换三个角色各自使用的模型。
+
+插件本身不含后端，它通过 HTTP 调用同仓库的 Python 服务（`../langgraph-collab/backend`）。
+
+> **面向终端用户的操作指南见 [USAGE.md](USAGE.md)**：从首次配置（密钥、后端自启、插件安装）
+> 到日常四步流程（查模型 → 发起任务 → 审批/归因挂起 → 交付），以及常见报错速查表，都给了
+> 可直接复制的话术。本文档侧重内部实现与自测，二者互补。
+
+## 前提
+
+1. 启动后端（在 `langgraph-collab/backend` 目录）：
+   ```bash
+   ./run-backend.cmd          # Windows，默认 127.0.0.1:8000
+   # 或
+   python start.py 8000
+   ```
+   `start.py` 会自动加载同目录的 `.env`（从 `.env.example` 复制一份填入密钥，`.env` 不入库）。
+   三个角色的模型与提供方在 `backend/config.yaml` 里配置，密钥只走环境变量：
+   `MODELGO_API_KEY`（gemini / gpt 共用网关）、`DEEPSEEK_API_KEY`（官方）。
+   缺密钥时 `/health` 返回 `models_ready: false` 并列出缺哪个，提交任务会返回 502。
+2. 后端默认监听 `http://127.0.0.1:8000`；如果改了地址，改 `cordis.patch.yml` 里的 `endpoint`。
+3. 后端需要 `.venv` 里有 `pytest`——沙箱执行器会真实调用它跑模型产物。
+
+## 沙箱执行
+
+后端 `config.yaml` 的 `sandbox.enabled: true` 时，DeepSeek 的产物会被写进
+`backend/.sandbox/<thread_id>/round-N/` 并真实跑一遍 pytest：
+
+- 执行阶段：真实输出写 `ExecutionReport.logs`，失败摘要写 `ExecutionReport.errors`；
+- 修复阶段：复跑结果回填 `FixReport.verification_passed` / `remaining_errors`，
+  而 `ExecutionReport.logs` 仍保留第一次执行的原始日志；
+- GPT 复核与收敛判断只看这些客观值——模型说"修好了"不作数。
+
+`/health` 的 `sandbox` 字段会报告是否启用与限额。
+
+## 工具
+
+### `langgraph_collab_submit`
+
+参数：`thread_id`（任务唯一 id，后续审批要复用它）、`message`（任务目标）。
+
+返回两种结局：
+
+- `pending_approval` —— 流程停在人工审批，摘要里带计划版本/目标/方案/步骤/验收、
+  GPT 审核结论与逐条问题、以及推荐动作。
+- `done` —— 链路已跑完，`data.result` 是最终产物，`data.report` 是修复报告
+  （`verification_passed`、`remaining_errors`）。
+
+### `langgraph_collab_approve`
+
+参数：`thread_id`、`action`，可选 `comment`、`extra_retries`、`plan_mode`。
+
+| action | 含义 |
+| --- | --- |
+| `approve` | 放行，按当前计划执行 |
+| `revise_partial` | 方向认可，只让 Gemini 微调步骤（计划版本 +1） |
+| `replan_full` | 方向不认可，推翻原路径重新规划 |
+| `retry_more` | 修复轮次耗尽后追加轮次，轮数由 `extra_retries` 指定（默认 1） |
+| `stop` | 终止，按 `force_stop` 结束流程 |
+| `replan` | **仅用于 `human_escalation` 挂起**：复核把失败归因到输入（缺关键前提），人工补充后让规划层重做方案 |
+| `retry` | **仅用于 `human_escalation` 挂起**：判定问题确实在执行层，绕过规划直接再执行一次 |
+
+`revise_partial` / `replan_full` / `replan` 的 `comment` 会作为修改意见传给规划模型，建议必填。
+`plan_mode`（`partial` / `full`）用来指定规划层走局部调整还是推翻技术路径，
+缺省按动作推断（`revise_partial` → `partial`，其余 → `full`）。
+
+`human_escalation` 与修复轮次耗尽是两种不同的挂起：前者是"问题出在输入，再返工也没用"，
+只能补前提（`replan`）或放弃（`stop`）；后者是"修不动了，要不要加预算"（`retry_more` / `stop`）。
+工具返回的摘要会写明是哪一种，别把两者的动作混用。
+
+### `langgraph_collab_get_models`
+
+无参数。返回三个角色当前使用的 provider、模型名、端点、`max_tokens`、`temperature`，
+以及密钥是否就绪。
+
+**它不会返回任何密钥内容**——连前缀或末几位都没有，只有环境变量名和"已就绪 / 未就绪"。
+排障也不需要密钥本身。
+
+### `langgraph_collab_set_model`
+
+参数：`role`（`gemini` / `gpt` / `deepseek`），以及至少一个要改的字段：
+`name`、`provider`（`google` / `openai` / `deepseek`）、`base_url`、`api_key_env`、
+`temperature`（0~2）、`max_tokens`（正整数）。
+
+| 要点 | 说明 |
+| --- | --- |
+| 只传 `role` | 插件侧就拒绝，不发请求 |
+| `base_url` / `api_key_env` 传空串 | 删掉该行，回落到角色默认值 |
+| 生效方式 | 后端原子写回 `config.yaml` 并重建图，**后续 `/submit` 立即使用新配置**，无需重启 |
+| 新密钥变量未设置 | 只降级这一个角色（调用时报"模型未配置"），其余角色不受影响 |
+| `max_tokens < 4096` | 响应里带警告：推理模型的思考与正文共用额度，实测有思考吃掉 4093 tokens 导致正文为空的情况，建议 ≥ 8192 |
+
+改动会落盘，所以是持久的；想还原就再用一次 `set_model` 把值改回去。
+
+## 错误语义
+
+HTTP 层失败不会抛出，而是返回 `ok: false` 加原文：
+
+- 后端没启动 → 提示确认 `uvicorn server:app` 已运行；
+- 404 → `thread_id` 不存在，先 `/submit`；
+- 409 → 两种含义：该 `thread_id` 没有待恢复的断点（已结束），**或**它还停在断点上
+  而你重复 `/submit` 了。后者要先 `/approve` 处理断点，或换一个 `thread_id`；
+- 422 → 参数不合法（例如 `action` 不在枚举内）；
+- 502 → 模型侧调用失败，`detail` 里是原始异常（如推理模型 token 用尽）。
+
+## 配置
+
+`cordis.patch.yml` 只暴露一个设置：
+
+```yaml
+- insert:
+    - id: langgraph-collab
+      name: '@local/langgraph-collab'
+      config:
+        endpoint: 'http://127.0.0.1:8000'
+```
+
+## 安装
+
+本插件以本地 bundle 形式装入 profile（`dsh.bundle.patch` 指向自带的 `cordis.patch.yml`）：
+
+```bash
+# 在 DSH 会话里让 Agent 执行（target 填本仓库 dslg-plugin 目录的绝对路径）：
+#   plugin_manager install_bundle  target = <你的克隆路径>\dslg-plugin
+```
+
+安装后 profile 的 `package.json` 会增加 `"@local/langgraph-collab": "link:<你的克隆路径>/dslg-plugin"`，
+`node_modules/@local/langgraph-collab` 是指向本目录的 Junction。改动源码后无需重装，重启会话即可生效。
+
+装好后在会话里直接让 Agent 调用 `langgraph_collab_submit` 即可。
+
+## 自测
+
+```bash
+# 1) schema 合法性：用 DSH 自己的 assertSupportedJsonSchema 校验四个工具
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_schema_check.mjs"
+
+# 2) 工具单元测试：替身 fetch，钉住 URL/方法/请求体/摘要/错误透传
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_model_tools.mjs"
+
+# 3) 端到端：需要后台起着 backend/_plugin_e2e_server.py（脚本化假模型）
+$env:ENDPOINT="http://127.0.0.1:8031"
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_e2e.mjs"
+
+# 4) 归因挂起的端到端：后端要以 E2E_SCENARIO=escalation 启动
+$env:ENDPOINT="http://127.0.0.1:8043"
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_e2e_escalation.mjs"
+```
+
+`_e2e.mjs` 会真的调一次 `set_model` 再改回去；`_plugin_e2e_server.py` 启动时把
+`config.yaml` 复制成 `_plugin_e2e_config.yaml` 并用 `WORKFLOW_CONFIG_PATH` 指过去，
+所以仓库里的真实配置不会被 e2e 改动。
+
+两个 e2e 脚本开头都会 `POST /__e2e/reset`。假模型的脚本队列是进程内一次性的，
+不重置的话同一个后端进程只能跑一遍（第二遍会撞上已耗尽的队列，流程直接跑到 done）。

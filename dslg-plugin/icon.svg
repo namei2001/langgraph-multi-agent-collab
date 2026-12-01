@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="LangGraph collaboration">
+  <rect width="64" height="64" rx="14" fill="#141821"/>
+  <!-- three nodes of the plan / review / execute chain -->
+  <circle cx="16" cy="20" r="6" fill="#5b9dff"/>
+  <circle cx="48" cy="20" r="6" fill="#8f7bff"/>
+  <circle cx="32" cy="46" r="7" fill="#31c48d"/>
+  <!-- links between them -->
+  <path d="M22 20h20" stroke="#5c6478" stroke-width="3" stroke-linecap="round"/>
+  <path d="M19 25l10 16" stroke="#5c6478" stroke-width="3" stroke-linecap="round"/>
+  <path d="M45 25L35 41" stroke="#5c6478" stroke-width="3" stroke-linecap="round"/>
+  <!-- approval checkpoint on the plan→execute path -->
+  <circle cx="32" cy="20" r="3.2" fill="#ffc857"/>
+</svg>

@@ -1,0 +1,334 @@
+"""图级端到端测试：用假模型跑完整条链路，验证 interrupt / resume / 回环 / 收敛。
+
+这些用例驱动真实的 LangGraph 运行时（含 checkpointer 序列化与中断恢复），
+只是把三个 LLM 换成脚本化的假模型，因此不需要任何 API 密钥。
+"""
+
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+
+from fakes import FakeModels
+from graph import build_graph
+from schemas import ExecutionReport, FixReport, Patch, Plan, PlanStep, RevisedPlan, Review
+
+
+def _plan(version: int = 1) -> Plan:
+    return Plan(
+        version=version,
+        goal="实现高并发订单扣减",
+        approach="分布式锁 + 幂等表",
+        steps=[PlanStep(step_id="S1", step="实现扣减", detail="加锁与幂等")],
+        acceptance=["无超卖"],
+        risks=[],
+    )
+
+
+def _review(scope: str = "none", approved: bool = True) -> Review:
+    return Review(approved=approved, revision_scope=scope, issues=[], summary="审核结论")
+
+
+CFG = {"configurable": {"thread_id": "t"}}
+
+
+async def test_full_chain_interrupts_then_completes_without_fix():
+    """规划→审核→审批中断→放行→执行→复核即达标→done（无修复轮）。"""
+    models = FakeModels(
+        gemini=[_plan()],
+        gpt=[_review("none"), RevisedPlan(feedback="已达标", patches=[], acceptance=["通过"])],
+        deepseek=[ExecutionReport(artifact="ART_V1", logs="ALL_TESTS_PASSED", errors="")],
+    )
+    graph = build_graph(*models.as_tuple(), checkpointer=InMemorySaver())
+
+    result = await graph.ainvoke({"messages": [{"role": "user", "content": "实现扣减"}]}, CFG)
+    assert "__interrupt__" in result
+    intr = result["__interrupt__"][0]
+    assert intr.value["stage"] == "human_approval"
+    assert intr.value["recommended_action"] == "approve"
+    assert intr.value["plan"]["goal"] == "实现高并发订单扣减"
+
+    # 审批节点上确实挂着断点
+    snapshot = await graph.aget_state(CFG)
+    assert snapshot.next == ("human_approval",)
+
+    final = await graph.ainvoke(Command(resume={"action": "approve"}), CFG)
+    assert final["execution"].artifact == "ART_V1"
+    # 未进入修复轮
+    assert final.get("iterations") is None or final.get("iterations") == 0
+    assert "__interrupt__" not in final
+    # 图已跑完
+    snapshot = await graph.aget_state(CFG)
+    assert snapshot.next == ()
+    assert models.deepseek.remaining == 0
+
+
+async def test_partial_revision_loops_back_to_planner_and_keeps_approach():
+    """revise_partial 应回到 gemini_plan，且版本递增、不执行未获批计划。"""
+    models = FakeModels(
+        gemini=[_plan(version=1), _plan(version=2)],
+        gpt=[_review("none"), _review("none"), RevisedPlan(feedback="ok", patches=[], acceptance=["x"])],
+        deepseek=[ExecutionReport(artifact="ART", logs="L", errors="")],
+    )
+    graph = build_graph(*models.as_tuple(), checkpointer=InMemorySaver())
+    await graph.ainvoke({"messages": [{"role": "user", "content": "需求"}]}, CFG)
+
+    result = await graph.ainvoke(
+        Command(resume={"action": "revise_partial", "comment": "补充锁超时"}), CFG
+    )
+    # 回环后再次停在审批
+    assert "__interrupt__" in result
+    assert result["__interrupt__"][0].value["plan"]["version"] == 2
+
+    # 回环期间执行节点不应被调用
+    assert models.deepseek.remaining == 1
+
+    snapshot = await graph.aget_state(CFG)
+    assert snapshot.values["plan_iterations"] == 2
+    assert snapshot.values["human_action"] == "revise_partial"
+
+
+async def test_full_replan_loops_back_and_increments_version():
+    models = FakeModels(
+        gemini=[_plan(version=1), _plan(version=2)],
+        gpt=[_review("full", approved=False), _review("none"), RevisedPlan(feedback="ok", patches=[], acceptance=["x"])],
+        deepseek=[ExecutionReport(artifact="ART", logs="L", errors="")],
+    )
+    graph = build_graph(*models.as_tuple(), checkpointer=InMemorySaver())
+    await graph.ainvoke({"messages": [{"role": "user", "content": "需求"}]}, CFG)
+
+    result = await graph.ainvoke(
+        Command(resume={"action": "replan_full", "comment": "改走队列"}), CFG
+    )
+    assert "__interrupt__" in result
+    assert result["__interrupt__"][0].value["plan"]["version"] == 2
+    assert models.deepseek.remaining == 1
+
+
+async def test_plan_budget_exhausted_force_executes():
+    """规划次数达上限后再选重构，必须放行执行（回环有出口）。
+
+    这里显式把 ``max_plan_iterations`` 钉成 3，测的是"闸门本身">
+    而不是"默认值是多少"：默认值随配置调整时这条用例不该跟着改。
+    """
+    models = FakeModels(
+        gemini=[_plan(version=1), _plan(version=2), _plan(version=3)],
+        gpt=[
+            _review("full", approved=False),
+            _review("full", approved=False),
+            _review("full", approved=False),
+            RevisedPlan(feedback="ok", patches=[], acceptance=["x"]),
+        ],
+        deepseek=[ExecutionReport(artifact="ART", logs="L", errors="")],
+    )
+    graph = build_graph(
+        *models.as_tuple(),
+        checkpointer=InMemorySaver(),
+        cfg={"workflow": {"max_plan_iterations": 3}, "prompts": {}},
+    )
+    await graph.ainvoke({"messages": [{"role": "user", "content": "需求"}]}, CFG)
+
+    await graph.ainvoke(Command(resume={"action": "replan_full"}), CFG)
+    await graph.ainvoke(Command(resume={"action": "replan_full"}), CFG)
+    # 第三次 plan_iterations 已是 3，路由强制 execute
+    final = await graph.ainvoke(Command(resume={"action": "replan_full"}), CFG)
+    assert "__interrupt__" not in final
+    assert final["execution"].artifact == "ART"
+
+
+async def test_fix_loop_runs_then_converges():
+    """执行有报错 → 复核给补丁 → 修复清干净 → 复核空补丁 → done。"""
+    models = FakeModels(
+        gemini=[_plan()],
+        gpt=[
+            _review("none"),
+            RevisedPlan(feedback="有报错需修", patches=[Patch(target="S1", action="fix lock")], acceptance=["x"]),
+            RevisedPlan(feedback="已达标", patches=[], acceptance=["x"]),
+        ],
+        deepseek=[
+            ExecutionReport(artifact="ART_V1", logs="EXEC_LOG", errors="TimeoutError"),
+            FixReport(final_artifact="ART_V2", changelog="修复锁", remaining_errors="", verification_passed=True),
+        ],
+    )
+    graph = build_graph(*models.as_tuple(), checkpointer=InMemorySaver())
+    await graph.ainvoke({"messages": [{"role": "user", "content": "需求"}]}, CFG)
+
+    final = await graph.ainvoke(Command(resume={"action": "approve"}), CFG)
+    assert final["execution"].artifact == "ART_V2"
+    assert final["iterations"] == 1
+    # 关键：原始执行日志未被修复说明污染
+    assert final["execution"].logs == "EXEC_LOG"
+    assert final["execution"].errors == ""
+    assert models.gpt.remaining == 0
+
+
+async def test_blocked_by_errors_until_exhausted_then_human_stops():
+    """模型每轮都给空补丁但报错一直在 → 兜底拦截到上限 → 二次中断 → stop。
+
+    这里刻意让模型永远返回 ``patches=[]``（即主观宣称"已达标"），
+    同时让修复报告 ``verification_passed=False``：这正是指南要求用
+    客观报错状态压制模型误判的场景。
+    """
+    models = FakeModels(
+        gemini=[_plan()],
+        gpt={
+            Review: [_review("none")],
+            RevisedPlan: [RevisedPlan(feedback="假装达标", patches=[], acceptance=["x"])],
+        },
+        deepseek={
+            ExecutionReport: [ExecutionReport(artifact="ART_V1", logs="L", errors="PERSISTENT_ERROR")],
+            # 修复也宣告无残留文字，但校验未通过 → 仍算有报错
+            FixReport: [FixReport(final_artifact="ART_V2", changelog="未真正修好", verification_passed=False)],
+        },
+        gpt_defaults={RevisedPlan: RevisedPlan(feedback="假装达标", patches=[], acceptance=["x"])},
+        deepseek_defaults={
+            FixReport: FixReport(final_artifact="ART_V3", changelog="仍未修好", verification_passed=False)
+        },
+    )
+    graph = build_graph(*models.as_tuple(), checkpointer=InMemorySaver())
+    await graph.ainvoke({"messages": [{"role": "user", "content": "需求"}]}, CFG)
+
+    result = await graph.ainvoke(Command(resume={"action": "approve"}), CFG)
+    # max_iterations=3 用尽后进入二次中断
+    assert "__interrupt__" in result
+    payload = result["__interrupt__"][0].value
+    assert payload["stage"] == "gpt_refine"
+    assert payload["iterations"] == 3
+    assert payload["error"] == "fix.verification_passed is False"
+
+    final = await graph.ainvoke(Command(resume={"action": "stop"}), CFG)
+    assert final["force_stop"] is True
+    assert "__interrupt__" not in final
+
+
+async def test_exhausted_retry_more_extends_budget_and_can_converge():
+    """二次中断选 retry_more → extra_retries 累加 → 再跑一轮后收敛。"""
+    dirty = dict(changelog="c", remaining_errors="E", verification_passed=False)
+    models = FakeModels(
+        gemini=[_plan()],
+        gpt={
+            Review: [_review("none")],
+            RevisedPlan: [],
+        },
+        deepseek={
+            ExecutionReport: [ExecutionReport(artifact="A1", logs="L", errors="E1")],
+            FixReport: [
+                FixReport(final_artifact="A2", **dirty),
+                FixReport(final_artifact="A3", **dirty),
+                FixReport(final_artifact="A4", **dirty),
+                FixReport(final_artifact="A5", changelog="修好了", remaining_errors="", verification_passed=True),
+            ],
+        },
+        # 模型永远声称"无补丁"，靠 objective 报错状态把回环撑住，直到最后一轮真修干净
+        gpt_defaults={RevisedPlan: RevisedPlan(feedback="继续", patches=[], acceptance=["x"])},
+        # retry_more 按归因改从 deepseek_execute 重来（旧行为是回 gpt_refine 空转），
+        # 因此执行节点会再要一份执行报告。
+        deepseek_defaults={
+            ExecutionReport: ExecutionReport(artifact="A4", logs="L", errors="E1")
+        },
+    )
+    graph = build_graph(*models.as_tuple(), checkpointer=InMemorySaver())
+    await graph.ainvoke({"messages": [{"role": "user", "content": "需求"}]}, CFG)
+
+    result = await graph.ainvoke(Command(resume={"action": "approve"}), CFG)
+    assert "__interrupt__" in result
+    assert result["__interrupt__"][0].value["iterations"] == 3
+
+    final = await graph.ainvoke(Command(resume={"action": "retry_more", "extra_retries": 2}), CFG)
+    assert final["extra_retries"] == 2
+    assert final["execution"].artifact == "A5"
+    assert final["execution"].errors == ""
+    assert final["execution"].logs == "L"
+    # retry_more 现在从执行重来而不是回复核空转：执行节点确实又被调了一次。
+    assert len(models.deepseek.calls_for(ExecutionReport)) == 2
+
+
+async def test_resume_with_bare_string_payload_is_tolerated():
+    """恢复载荷是裸字符串时，合法动作应被采纳而不是崩掉。"""
+    models = FakeModels(
+        gemini=[_plan()],
+        gpt={
+            Review: [_review("none")],
+            RevisedPlan: [RevisedPlan(feedback="ok", patches=[], acceptance=["x"])],
+        },
+        deepseek={ExecutionReport: [ExecutionReport(artifact="ART", logs="L", errors="")]},
+    )
+    graph = build_graph(*models.as_tuple(), checkpointer=InMemorySaver())
+    await graph.ainvoke({"messages": [{"role": "user", "content": "需求"}]}, CFG)
+
+    result = await graph.ainvoke(Command(resume="approve"), CFG)
+    assert "__interrupt__" not in result
+    snapshot = await graph.aget_state(CFG)
+    assert snapshot.values["human_action"] == "approve"
+    assert snapshot.values["human_approved"] is True
+
+
+async def test_unknown_action_string_falls_back_to_review_scope():
+    """未知动作词不得被当成放行：按 review.revision_scope 回退重规划。"""
+    models = FakeModels(
+        gemini=[_plan()],
+        gpt={
+            Review: [_review("full", approved=False)],
+            RevisedPlan: [],
+        },
+        deepseek={ExecutionReport: []},
+        # 回环回到规划节点时会再要一个 Plan，再次审核也会再要一个 Review
+        gemini_defaults={Plan: _plan(version=2)},
+        gpt_defaults={Review: _review("full", approved=False)},
+    )
+    graph = build_graph(*models.as_tuple(), checkpointer=InMemorySaver())
+    await graph.ainvoke({"messages": [{"role": "user", "content": "需求"}]}, CFG)
+
+    result = await graph.ainvoke(Command(resume="随便什么"), CFG)
+    # 回退为 replan_full → 回到规划节点，再次停在审批
+    assert "__interrupt__" in result
+    snapshot = await graph.aget_state(CFG)
+    assert snapshot.values["human_action"] == "replan_full"
+
+
+async def test_state_persists_across_saver_reload(tmp_path):
+    """换一个 saver 实例重新读同一 thread，断点仍在（模拟服务重启）。"""
+    import aiosqlite
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+    from server import SCHEMAS_ALLOWLIST
+
+    dbfile = str(tmp_path / "restart.db")
+
+    models = FakeModels(
+        gemini=[_plan()],
+        gpt={Review: [_review("none")]},
+        deepseek={},
+    )
+    serde = JsonPlusSerializer(allowed_msgpack_modules=SCHEMAS_ALLOWLIST)
+    conn = await aiosqlite.connect(dbfile)
+    try:
+        saver = AsyncSqliteSaver(conn, serde=serde)
+        await saver.setup()
+        graph = build_graph(*models.as_tuple(), checkpointer=saver)
+        await graph.ainvoke({"messages": [{"role": "user", "content": "需求"}]}, CFG)
+    finally:
+        await conn.close()
+
+    # 全新连接 + 全新 saver 实例
+    conn2 = await aiosqlite.connect(dbfile)
+    try:
+        saver2 = AsyncSqliteSaver(conn2, serde=JsonPlusSerializer(allowed_msgpack_modules=SCHEMAS_ALLOWLIST))
+        await saver2.setup()
+        models2 = FakeModels(
+            gpt={
+                Review: [_review("none")],
+                RevisedPlan: [RevisedPlan(feedback="ok", patches=[], acceptance=["x"])],
+            },
+            deepseek={ExecutionReport: [ExecutionReport(artifact="ART", logs="L", errors="")]},
+        )
+        graph2 = build_graph(*models2.as_tuple(), checkpointer=saver2)
+        snapshot = await graph2.aget_state(CFG)
+        assert snapshot.next == ("human_approval",)
+        # 模型对象跨进程重建后仍是 Pydantic 实例
+        assert type(snapshot.values["plan"]).__name__ == "Plan"
+
+        final = await graph2.ainvoke(Command(resume={"action": "approve"}), CFG)
+        assert final["execution"].artifact == "ART"
+    finally:
+        await conn2.close()

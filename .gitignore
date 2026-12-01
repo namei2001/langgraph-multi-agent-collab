@@ -1,0 +1,59 @@
+# --- 密钥与本地配置：绝不入库 ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- 运行时产物 ---
+.sandbox/
+logs/
+*.log
+*.log.1
+checkpoints.db
+checkpoints.db-shm
+checkpoints.db-wal
+checkpoints.db-journal
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Node ---
+node_modules/
+
+# --- 编辑器/系统 ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# --- 会话/记忆工具的本地状态（每个开发者自动生成） ---
+.memsearch/
+聚合会话/
+
+# --- 一次性的本地诊断脚本（保留在仓库里的验收脚本见下方说明） ---
+write_probe*
+_scan*.cjs
+
+# 插件 e2e 在启动时把 config.yaml 复制出的旁路配置（真的会被 set_model 改写）
+_plugin_e2e_config.yaml
+
+# 这几个是随代码走的验收工具，不要忽略：
+#   langgraph-collab/backend/_live_check.py        （真实 API 冒烟）
+#   langgraph-collab/backend/_demo_fix_loop.py     （缺陷注入的修复闭环演示）
+#   langgraph-collab/backend/_acceptance.py        （6 个核心端点的验收）
+#   langgraph-collab/backend/_edge_cases.py        （边界语义探测）
+#   langgraph-collab/backend/_verify_thread.py     （拉 thread 状态并复跑产物）
+#   langgraph-collab/backend/_plugin_e2e_server.py （_e2e.mjs 的假模型后端）

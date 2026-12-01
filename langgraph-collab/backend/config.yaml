@@ -1,0 +1,120 @@
+# 协作链路运行时配置。
+#
+# 每个角色显式声明以下字段（缺一不可，方便一眼看清走的哪条链路）：
+#   provider      客户端类型：google（原生 Gemini SDK）/ openai（任意 OpenAI 兼容端点）/ deepseek
+#   name          模型 ID，必须替换为账号下实际可用的名字，否则调用返回 NOT_FOUND
+#   base_url      兼容端点地址；不填则用该客户端的默认地址
+#   api_key_env   密钥所在的环境变量名
+#   temperature   采样温度
+#   max_tokens    输出上限；推理模型（reasoning tokens 与正文共用额度）给 ≥ 32768
+#
+# 密钥不入库，统一从环境变量读取。启动时由 start.py 从 .env 载入
+# （run-backend.cmd 只是调用 start.py，本身不读密钥）。当前样例用到的变量：
+#   MODELGO_API_KEY / DEEPSEEK_API_KEY
+# 各角色实际读取哪个变量，由下面各自的 api_key_env 决定，可按需改名。
+#
+# 当前分工（实测可用）：
+#   gemini  → ModelGo 网关上的 gemini-4-carbon
+#   gpt     → ModelGo 网关上的 gpt-6.1-sol
+#   deepseek→ DeepSeek 官方 deepseek-flash（即 DeepSeek-V4.1-Flash-1017）
+
+workflow:
+  # 规划回环上限（gemini_plan -> gpt_review -> human_approval）。
+  # 取 4 而不是 3：实测里"首轮方案 → 归因打回补前提 → 执行失败再打回"很常见，
+  # 上限 3 会让第三次真正需要的修订被闸门拦下、直接交给人工，白跑两轮。
+  max_plan_iterations: 4
+  # 修复回环上限（gpt_refine -> deepseek_fix）
+  max_iterations: 3
+  # 执行层返工的连续次数上限：复核连续这么多轮都判"执行与方案不一致"时，
+  # 说明问题大概率不在执行细节上，自动升级为打回 gemini_plan 重新审视方案。
+  # 口径是"容忍几次连续失败"：取 3 表示前两轮继续在实现层修（正常的两步修复
+  # 不该被升级打断），第三轮仍失败才升级。设为 0 表示关闭这层升级。
+  max_local_retries: 3
+  # 复核总轮次硬上限，兜住所有分流叠加后的最长路径。
+  # 它是最后一道闸门：无论走哪条归因分支，累计复核到这里都必须交给人工。
+  # 设为 0 表示不限制（不建议，等于放弃这一层保护）。
+  max_total_rounds: 12
+  # 打回重做时注入的"最近一次失败摘要"字符上限。
+  # 只保留归因原因、可执行指令与最新报错，更早的历史废稿不再回灌。
+  max_feedback_chars: 1200
+  # 首轮规划时从需求里裁剪出的摘要字符上限（存进状态字段 requirement_brief）。
+  # 摘要会随执行/复核/修复三处提示词一起下发，太长会让每轮提示词线性膨胀。
+  # 需求里内联给出的验收测试代码会被优先原样保留，不被摘要预算挤掉。
+  max_requirement_chars: 4000
+
+models:
+  gemini:
+    provider: openai
+    name: "gemini-4-carbon"
+    base_url: "https://api.modelgo.ai/v1"
+    api_key_env: MODELGO_API_KEY
+    temperature: 0.3
+    # 该模型是推理模型：实测 reasoning 通常 500~700 tokens，但遇到过
+    # 单次推理吃掉 4093 tokens、正文为空并抛 LengthFinishReasonError 的情况。
+    # 上下文有 1M，给足预算换稳定，别在这里抠。
+    max_tokens: 32768
+  gpt:
+    provider: openai
+    name: "gpt-6.1-sol"
+    base_url: "https://api.modelgo.ai/v1"
+    api_key_env: MODELGO_API_KEY
+    temperature: 0.2
+    max_tokens: 8192
+  deepseek:
+    provider: deepseek
+    name: "deepseek-flash"
+    base_url: "https://api.deepseek.com"
+    api_key_env: DEEPSEEK_API_KEY
+    temperature: 0.1
+    # 同样是推理模型，而且比 gemini 更能"想"：实测同一个「写 CSV 解析器 + 测试」
+    # 的任务，思考段落吃掉 14174 tokens 才肯写正文；给 8192 时 reasoning 会吃满
+    # 全部额度、正文为空，表现为解析失败「响应为空」。
+    max_tokens: 32768
+    # 注意：这里刻意不关闭 thinking。DeepSeek 官方模型默认开思考，
+    # 而 thinking 模式不支持 tool_choice，所以结构化输出走"提示词约束 + 正文解析"
+    # （见 structured.py），不再用 with_structured_output。
+
+# 受控执行沙箱：把模型产物落到隔离目录里真实跑 pytest，用真实结果回填
+# ExecutionReport / FixReport，而不是听模型自报"我修好了"。
+sandbox:
+  enabled: true
+  base_dir: ".sandbox"
+  timeout_seconds: 120
+  max_files: 50
+  # 产物总字节上限，防止模型吐一个巨型文件把磁盘打满
+  max_bytes: 2000000
+
+prompts:
+  gemini_plan:
+    system: |
+      你是资深方案规划师，任务可能涉及文档撰写/深度分析，也可能涉及代码开发/架构改造。
+      请明确目标、核心路径或分析框架（approach）、编号步骤（S1, S2...）、验收标准与风险点。
+      - 局部微调（partial）：保留已认可的 approach 与未受影响步骤，仅修改问题步骤并在 revision_notes 说明改动。
+      - 方向重构（full）：重新设计 approach 与整体步骤。
+  gpt_review:
+    system: |
+      你是严格的技术与方案审核官。评估计划的整体方向、步骤完整性、边界条件与风险控制，
+      输出 approved、revision_scope（none/partial/full）与具体问题列表。
+  deepseek_execute:
+    system: |
+      你是严谨的落地执行工程师。严格按已获批计划执行，如实输出产物、执行期原始日志及报错/假设。
+  gpt_refine:
+    system: |
+      你是质量复核与方案优化专家。结合原计划、执行反馈与上一轮修复的 remaining_errors / verification_passed 判断是否达标。
+      注意：remaining_errors / verification_passed 由沙箱真实执行回填，是客观事实，不要凭猜测推翻。
+      硬性规则：
+      1. 若当前存在非空报错（remaining_errors 非空或 verification_passed 为 False），patches 不得为空列表 []；
+      2. 仅当当前无报错、校验通过且满足验收标准时，patches 才可为空列表 []。
+      归因要求：除 feedback / patches / acceptance 外，还要给出 status、route_to、error_type、
+      reason 与 actionable_feedback，指明"该改执行还是该改方案"。判定标准见请求里的【归因铁律】。
+      归因要点（与请求里的【归因铁律】一致，冲突时以后者为准）：
+      - 方案层 vs 执行层的分界是"修好它是否需要改动接口签名、模块拆分或数据结构"：
+        需要 → PLAN_DEFECT / GEMINI；只在既有接口内改实现 → EXECUTION_ERROR / DEEPSEEK。
+      - 参数遗漏、单测断言未对齐、格式/导入/类型错误一律算 EXECUTION_ERROR，不要打回 GEMINI。
+      - 同一处连续多轮修不好时，优先怀疑方案前提，不要继续让执行层猜。
+      - actionable_feedback 要写到能被下一节点直接照做的粒度（文件/函数/分支级，或方案的哪一步哪个假设不成立）。
+  deepseek_fix:
+    system: |
+      你是精准的问题修复工程师。按修正计划修复当前产物，输出 final_artifact、changelog、
+      remaining_errors（无残余问题时置空字符串 ""）与 verification_passed（是否通过校验）。
+      注意：后端会在沙箱里真实复跑 pytest 并覆盖这两项，如实填写即可，不要为了"通过"而虚报。
