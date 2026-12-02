@@ -18,6 +18,7 @@ import graph as graph_module
 from fakes import FakeModels
 from graph import (
     _acceptance_gate,
+    _acceptance_name,
     _expected_acceptance_files,
     _requirement_brief,
     _requirement_text,
@@ -228,6 +229,61 @@ def test_gate_passes_when_acceptance_file_was_collected():
     assert _acceptance_gate(state) is None
 
 
+def test_acceptance_name_strips_directory_prefix_and_node_id():
+    """``pytest --collect-only`` 给的是相对 rootdir 的路径，要归一成文件名。"""
+    assert _acceptance_name(ACCEPTANCE_FILE) == ACCEPTANCE_FILE
+    assert (
+        _acceptance_name(".sandbox/bench-attr-20261201-01/round-2/test_lease_ledger.py")
+        == "test_lease_ledger.py"
+    )
+    # 节点 id 还带 ``::用例名``
+    assert (
+        _acceptance_name(".sandbox/t/round-0/test_x.py::test_a") == "test_x.py"
+    )
+    # Windows 分隔符与空白
+    assert _acceptance_name("  .sandbox\\t\\round-0\\test_x.py  ") == "test_x.py"
+    assert _acceptance_name("") == ""
+
+
+def test_gate_passes_when_collected_files_carry_sandbox_round_prefix():
+    """实测死锁回归：沙箱 round 目录前缀曾被当成"缺文件"，导致 gate 恒 FAIL。
+
+    thread ``bench-attr-20261201-01`` 上 gate 连判 29 次 FAIL，把三个预算全部
+    耗尽也没能收敛——根因就是 ``expected`` 是裸名、``collected`` 带
+    ``.sandbox/<thread>/round-N/`` 前缀，直接字符串相等永远不成立。
+    """
+    state = _state(
+        requirement_brief=REQUIREMENT,
+        sandbox_meta={
+            "ok": True,
+            "not_applicable": False,
+            "files": ["ttl_cache.py", ACCEPTANCE_FILE],
+            "collected_files": [
+                f".sandbox/bench-attr-20261201-01/round-2/{ACCEPTANCE_FILE}"
+            ],
+            "collect_error": "",
+        },
+    )
+    assert _acceptance_gate(state) is None
+
+
+def test_gate_still_fails_when_only_other_files_carry_the_prefix():
+    """归一化不能把"真的缺文件"一起放过。"""
+    state = _state(
+        requirement_brief=REQUIREMENT,
+        sandbox_meta={
+            "ok": True,
+            "not_applicable": False,
+            "files": ["ttl_cache.py", "test_ttl_cache.py"],
+            "collected_files": [".sandbox/t/round-0/test_ttl_cache.py"],
+            "collect_error": "",
+        },
+    )
+    gate = _acceptance_gate(state)
+    assert gate is not None
+    assert gate["missing"] == [ACCEPTANCE_FILE]
+
+
 def test_gate_fails_when_acceptance_file_missing_from_collection():
     state = _state(
         requirement_brief=REQUIREMENT,
@@ -330,6 +386,11 @@ def test_refine_overrides_model_pass_when_acceptance_file_missing():
     assert ACCEPTANCE_FILE in revised.reason
     # 必须给出可执行的补丁，否则修复节点无事可做
     assert revised.patches and ACCEPTANCE_FILE in revised.patches[0].target
+    # feedback 与 reason 必须讲同一件事：只改 reason 会让状态里出现
+    # "feedback 说代码有问题、reason 说缺文件"的自相矛盾
+    assert ACCEPTANCE_FILE in revised.feedback
+    assert "模型自评已被硬校验改判" in revised.feedback
+    assert "我认为达标" in revised.feedback
     assert out["consecutive_execution_errors"] == 1
     assert out["plan_origin"] == "attribution"
 
@@ -474,3 +535,77 @@ def test_graph_fails_run_when_acceptance_file_never_produced(tmp_path):
     assert "__interrupt__" in stopped
     # 关键：即使模型自己判 PASS，也绝不能变成"完成"
     assert stopped["revised_plan"].patches or "__interrupt__" in stopped
+
+
+def test_graph_converges_when_acceptance_file_is_really_collected(tmp_path):
+    """整图回归：验收文件真的被收集到（节点 id 带 round 前缀）时必须能收尾。
+
+    这是上面那条用例的对照组，也是实测死锁的直接回归——同一套图、同一份
+    需求，产物里写足了 ``test_acceptance.py`` 之后，gate 必须放行、跑完收尾，
+    而不是继续判"缺文件"把预算耗光。
+
+    这里刻意在沙箱目录**上方**放一个 ``pytest.ini``：pytest 的 rootdir 会落到
+    那个 ini 所在的目录，于是 ``--collect-only`` 给的节点 id 带上
+    ``.sandbox/<thread>/round-N/`` 前缀 —— 生产环境正是这个形态（backend 目录
+    里有 ``pytest.ini``）。不放 ini 时 node id 是裸名，测不出这个缺陷。
+    """
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    box = Sandbox(base_dir=tmp_path / "sbx", timeout_seconds=90)
+
+    artifact = (
+        "```python\n# path: ttl_cache.py\n"
+        "class TTLCache:\n"
+        "    def __init__(self, capacity, clock=None):\n"
+        "        self.capacity = capacity\n"
+        "```\n"
+        "```python\n# path: test_acceptance.py\n"
+        "from ttl_cache import TTLCache\n"
+        "\n"
+        "\n"
+        "def test_expired_boundary_is_inclusive():\n"
+        "    assert TTLCache(2) is not None\n"
+        "```"
+    )
+
+    models = FakeModels(
+        gemini=[_plan()],
+        gpt=[
+            Review(approved=True, revision_scope="none", issues=[], summary="看着行"),
+            RevisedPlan(
+                feedback="沙箱全绿且验收文件在",
+                patches=[],
+                acceptance=["x"],
+                status="PASS",
+                route_to="NONE",
+                error_type="NONE",
+                reason="验收文件已跑过",
+            ),
+        ],
+        deepseek=[
+            ExecutionReport(artifact=artifact, logs="", errors=""),
+        ],
+    )
+    graph = build_graph(
+        *models.as_tuple(),
+        checkpointer=InMemorySaver(),
+        sandbox=box,
+        cfg={"workflow": {"max_iterations": 1}, "prompts": {}},
+    )
+    cfg = {"configurable": {"thread_id": "d3-converge"}}
+
+    first = graph.invoke({"messages": [AIMessage(content=REQUIREMENT)]}, cfg)
+    assert "__interrupt__" in first
+
+    done = graph.invoke(Command(resume={"action": "approve"}), cfg)
+
+    # 沙箱确实跑了验收测试，且收集到的是带 round 前缀的节点 id
+    meta = done["sandbox_meta"]
+    assert meta["collected_files"], meta
+    assert all(
+        name.endswith(ACCEPTANCE_FILE) for name in meta["collected_files"]
+    ), meta["collected_files"]
+    # 这条断言把"前缀真的存在"钉住，否则本用例会退化成裸名场景、测不出缺陷
+    assert any("/" in name for name in meta["collected_files"]), meta["collected_files"]
+    # gate 放行 → 模型判 PASS 就是真的收尾，不再有二次中断
+    assert done["revised_plan"].status == "PASS"
+    assert "__interrupt__" not in done

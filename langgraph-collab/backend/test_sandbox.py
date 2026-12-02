@@ -214,6 +214,109 @@ def test_code_lines_are_not_mistaken_for_labels():
     assert "# path:" not in blocks[0][1]
 
 
+# 实测 thread bench-attr-20261201-01 的产物：枚举成员被当成文件名标签，
+# 源码从中间被切开，pytest 报 ``'Ledger' object has no attribute 'commit'``。
+ENUM_CONFUSION = """lease_ledger.py:
+import threading
+
+
+class LeaseState:
+    RESERVED = "reserved"
+    COMMITTED = "committed"
+
+
+class Ledger:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._leases = {}
+
+    def commit(self, token):
+        with self._lock:
+            lease = self._leases[token]
+            if lease.state is LeaseState.RESERVED:
+                lease.state = LeaseState.COMMITTED
+            return lease
+
+
+test_lease_ledger.py:
+from lease_ledger import Ledger, LeaseState
+
+
+def test_commit_blocks_release():
+    ledger = Ledger()
+    assert ledger is not None
+"""
+
+
+def test_enum_members_are_not_mistaken_for_filenames():
+    """``if lease.state is LeaseState.RESERVED:`` 曾被判成文件名标签。
+
+    前缀 ``if lease.state is `` 里没有任何代码符号，文件名位置又恰好是
+    ``LeaseState.RESERVED`` 这种 ``X.Y`` 形态，旧规则会认成标签，于是源码
+    被腰斩、还多出 ``LeaseState.RESERVED`` / ``LeaseState_dup3.RESERVED``
+    两个垃圾文件。
+    """
+    for line in (
+        "            if lease.state is LeaseState.RESERVED:",
+        "            case LeaseState.RESERVED:",
+        "    LeaseState.RESERVED:",
+    ):
+        assert artifact_files._label_name(line) == ""
+        assert artifact_files._banner_name(line) == ""
+        assert artifact_files._labelled_name(line) == ""
+        assert artifact_files._path_decl_name(line) == ""
+
+
+def test_artifact_with_enum_members_stays_two_files():
+    """整份产物只该落两个文件，且 ``commit`` 必须还在源码里。"""
+    files = plan_files(ENUM_CONFUSION)
+    assert set(files) == {"lease_ledger.py", "test_lease_ledger.py"}
+    assert "def commit" in files["lease_ledger.py"]
+    assert "LeaseState.RESERVED" in files["lease_ledger.py"]
+    assert "test_commit_blocks_release" in files["test_lease_ledger.py"]
+
+
+def test_path_declaration_splits_bare_multifile_artifact():
+    """``# path:`` 以前只用来给单块取名，不参与切块；实测模型就用它分隔多文件。
+
+    thread bench-attr-20261201-01 的最终产物没有任何 markdown 围栏，全靠两行
+    ``# path:`` 分段；不切块会把测试代码并进 ``lease_ledger.py``。
+    """
+    text = (
+        "# path: lease_ledger.py\n"
+        "class Ledger:\n"
+        "    pass\n"
+        "\n"
+        "# path: test_lease_ledger.py\n"
+        "from lease_ledger import Ledger\n"
+        "\n"
+        "\n"
+        "def test_ok():\n"
+        "    assert Ledger()\n"
+    )
+    blocks = extract_blocks(text)
+    assert len(blocks) == 2
+    files = plan_files(text)
+    assert set(files) == {"lease_ledger.py", "test_lease_ledger.py"}
+    assert "class Ledger" in files["lease_ledger.py"]
+    assert "test_ok" in files["test_lease_ledger.py"]
+
+
+def test_path_declaration_inside_string_is_not_a_separator():
+    """代码里的 ``x = "# path: a.py"`` 不是独占一行的声明，不能切块。"""
+    text = (
+        "# path: m.py\n"
+        "x = 1\n"
+        'y = "# path: fake.py"\n'
+        "# path: test_m.py\n"
+        "def test_x():\n"
+        "    assert 1\n"
+    )
+    files = plan_files(text)
+    assert set(files) == {"m.py", "test_m.py"}
+    assert "fake.py" not in files
+
+
 # 实测 DeepSeek 另一种分隔写法：注释横幅，两边等号夹住文件名。
 BANNER = """# === intervals_merge.py ===
 from __future__ import annotations

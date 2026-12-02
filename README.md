@@ -75,7 +75,7 @@ DSH-LG/
 │       ├── start.py               #   统一入口：加载 .env → 起 uvicorn
 │       ├── run-backend.cmd        #   Windows 手动启动
 │       ├── .env.example           #   密钥占位符（复制成 .env 使用）
-│       ├── test_*.py              #   14 个测试文件，312 例
+│       ├── test_*.py              #   14 个测试文件，320 例
 │       ├── _acceptance.py         #   端点验收（9 项）
 │       ├── _edge_cases.py         #   边界探测（7 项）
 │       ├── _live_check.py         #   真实 API：思考模式下的结构化输出
@@ -217,7 +217,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File service\remove-autostart.ps1
 | --- | --- | --- |
 | [dslg-plugin/USAGE.md](dslg-plugin/USAGE.md) | **终端用户** | 首次配置、日常四步流程、7 种审批动作话术、常见报错速查 |
 | [dslg-plugin/README.md](dslg-plugin/README.md) | 插件开发者 | 工具声明、endpoint 配置、安装与自测命令 |
-| [langgraph-collab/backend/README.md](langgraph-collab/backend/README.md) | 后端开发者 | 8 个端点、8 个节点、配置项、结构化输出、沙箱执行、收敛语义、312 例测试清单 |
+| [langgraph-collab/backend/README.md](langgraph-collab/backend/README.md) | 后端开发者 | 8 个端点、8 个节点、配置项、结构化输出、沙箱执行、收敛语义、320 例测试清单 |
 | [langgraph-collab/backend/service/README.md](langgraph-collab/backend/service/README.md) | 运维 | 自启动参数表、任务配置、日志位置、排查表 |
 | [docs/guides/README.md](docs/guides/README.md) | 想追设计过程的人 | 6 份设计文档的版本关系；**建议只读最终版 `-4`** |
 
@@ -225,7 +225,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File service\remove-autostart.ps1
 
 ```bash
 cd langgraph-collab/backend
-pytest -v                     # 312 passed
+pytest -v                     # 320 passed
 ```
 
 全部使用假模型（`fakes.py`）与真实子进程 pytest，不联网、不需要 API 密钥。
@@ -233,12 +233,12 @@ pytest -v                     # 312 passed
 | 文件 | 用例 | 覆盖 |
 | --- | --- | --- |
 | `test_attribution_routing.py` | 52 | 归因分流：字段补齐与纠偏、五分支路由、连续执行层返工升级、两类误判的边界防护、规划预算闸门、全局轮次闸门、旧三分支兼容、`human_escalation` 三种决策、上下文瘦身 |
-| `test_sandbox.py` | 55 | 产物还原 7 种形态、文件名安全、真实 pytest 通过/失败/超时/跳过、无测试可跑时的"不适用"语义、回填口径、每轮清目录、`--collect-only` 证据 |
+| `test_sandbox.py` | 59 | 产物还原 7 种形态、文件名安全、真实 pytest 通过/失败/超时/跳过、无测试可跑时的"不适用"语义、回填口径、每轮清目录、`--collect-only` 证据、枚举成员不被误当文件名、`# path:` 多文件切块 |
 | `test_structured_output.py` | 31 | 提示词注入、推理段落/围栏剥离、多候选 JSON 提取与截断检测、空响应 token 诊断 |
 | `test_server_api.py` | 27 | 6 个核心端点（404/409/422/503、SSE 事件序列、断点续跑、重复 submit 守卫、`human_escalation` 后 `replan` 续跑） |
+| `test_requirement_brief.py` | 27 | 需求摘要裁剪、三处下游提示词注入、验收文件硬校验（含 `--collect-only` 节点 id 前缀归一化）、沙箱元数据进状态、整图收敛/不收敛对照 |
 | `test_service_scripts.py` | 26 | `.cmd` 纯 ASCII、`.ps1` 带 BOM、无写死盘符/用户名、无密钥、参数默认值、`Limited` 与不限时限 |
 | `test_models_endpoint.py` | 25 | `GET`/`PATCH /config/models`：快照结构与"绝不含密钥"、单字段热更新、注释保留、跨角色隔离、非法参数 422、行级改写安全网 |
-| `test_requirement_brief.py` | 23 | 需求摘要裁剪、三处下游提示词注入、验收文件硬校验、沙箱元数据进状态 |
 | `test_convergence_fallback.py` | 13 | 双条件客观收敛的优先级、过期报错不拖回 fix、`force_stop` 短路、超限后按归因选重试起点 |
 | `test_final_alignment.py` | 13 | 字段口径、修复回写保留原始执行日志、提示词透传、审批路由 |
 | `test_provider_routing.py` | 12 | provider 路由、网关密钥跨角色复用、思考模式开关 |

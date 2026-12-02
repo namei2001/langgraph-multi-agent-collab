@@ -243,12 +243,12 @@ thread 不存在返回 404，已跑完返回 409，避免 `Command(resume=...)` 
 cd backend && pytest -v
 ```
 
-测试全部使用假模型（`fakes.py`）与真实子进程 pytest，不联网、不需要 API 密钥（共 312 例）：
+测试全部使用假模型（`fakes.py`）与真实子进程 pytest，不联网、不需要 API 密钥（共 320 例）：
 
 - `test_structured_output.py`（31）— 提示词注入、推理段落/围栏剥离、多候选 JSON 提取与截断检测、Pydantic 校验报错、空响应诊断
-- `test_sandbox.py`（55）— 产物还原（围栏/文件名标签/注释横幅/裸横幅/带 FILE 标签的横幅/标签词前置的 `文件：x.py`/RST 标题/裸源码）、说明小节截断、文件名安全、沙箱真实跑 pytest 的通过/失败/超时/跳过、无测试可跑时的"不适用"语义、回填口径、每轮落盘前清理同目录残留、`--collect-only` 证据
+- `test_sandbox.py`（59）— 产物还原（围栏/文件名标签/注释横幅/裸横幅/带 FILE 标签的横幅/标签词前置的 `文件：x.py`/RST 标题/裸源码）、说明小节截断、枚举成员不被误当文件名、`# path:` 多文件切块、文件名安全、沙箱真实跑 pytest 的通过/失败/超时/跳过、无测试可跑时的"不适用"语义、回填口径、每轮落盘前清理同目录残留、`--collect-only` 证据
 - `test_sandbox_integration.py`（10）— 执行与修复节点接沙箱后的真实回填、模型虚报被翻转、与收敛路由联动、修干净后清空已完成 `patches` 并盖 `has_runtime_error`
-- `test_requirement_brief.py`（23）— 需求摘要裁剪（内联验收代码原样保留/正文与代码配额）、三处下游提示词注入、验收文件硬校验（`_expected_acceptance_files` 只认显式 `# path:` 声明、`_acceptance_gate` 在未收集/收集报错/不适用时判缺、复核改判 FAIL 且补 patches）、沙箱元数据落进状态
+- `test_requirement_brief.py`（27）— 需求摘要裁剪（内联验收代码原样保留/正文与代码配额）、三处下游提示词注入、验收文件硬校验（`_expected_acceptance_files` 只认显式 `# path:` 声明、`_acceptance_name` 归一化 `--collect-only` 的节点 id 前缀、`_acceptance_gate` 在未收集/收集报错/不适用时判缺、复核改判 FAIL 且补 patches 与一致的 feedback）、沙箱元数据落进状态、整图收敛与不收敛的对照
 - `test_env_file.py`（7）— `.env` 解析、进程环境优先、启动脚本与 `.env.example` 不含真实密钥
 - `test_attribution_routing.py`（52）— 归因分流：`_resolve_attribution` 的字段补齐与"判 PASS 但客观报错非空"纠偏、五分支路由、连续执行层返工升级（默认容忍 2 轮，第 3 轮升级）、两类误判的边界防护、规划预算闸门、全局轮次闸门、旧式三分支兼容、`human_escalation` 挂起的 replan/retry/stop、上下文瘦身（`_clip` / `_failure_digest` 带 `error_type`）
 - `test_final_alignment.py`（13）— 字段口径、修复回写保留原始日志、提示词透传、审批路由

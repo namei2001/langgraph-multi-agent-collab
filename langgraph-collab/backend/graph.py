@@ -556,6 +556,25 @@ def _requirement_text(state: CollaborationState, limit: int = 4000) -> str:
     return _requirement_brief(getattr(last, "content", str(last)), limit)
 
 
+def _acceptance_name(name: str) -> str:
+    """把"验收文件名"或"pytest 节点 id 里的路径"统一成裸文件名。
+
+    ``pytest --collect-only`` 给的节点 id 是**相对 rootdir 的路径**，实测形如
+    ``.sandbox/<thread>/round-2/test_x.py::test_a``：沙箱在 ``<backend>/.sandbox/
+    <thread>/round-N`` 下起 pytest，rootdir 落到 backend，于是 node id 带上了一长
+    串父目录前缀。而 ``_expected_acceptance_files`` 从需求里抠出来的是裸名。
+    两头直接字符串相等，会把"明明收集到了"判成"没收集到"，复核因此恒判 FAIL ——
+    这是个不可能收敛的死锁，不是模型的问题，所以在这里把两侧都归一成文件名。
+
+    只取最后一段是安全的：沙箱落盘时所有文件都平铺在同一个工作目录里
+    （``plan_files`` 已把 ``pkg/mod.py`` 压成 ``mod.py``），不存在同名不同目录。
+    """
+    text = str(name or "").strip().replace("\\", "/")
+    # 节点 id 可能带 ``::用例名``，先切掉再取文件名
+    text = text.split("::", 1)[0].strip()
+    return text.rsplit("/", 1)[-1]
+
+
 def _acceptance_gate(state: CollaborationState) -> dict | None:
     """验收文件硬校验：任务要求原样落盘的验收测试没被本轮收集到时，强制判 FAIL。
 
@@ -585,7 +604,10 @@ def _acceptance_gate(state: CollaborationState) -> dict | None:
             # 老结果没有收集信息时，退回用本轮写入的文件名判断
             collected = [str(name) for name in (meta.get("files") or [])]
 
-    missing = [name for name in expected if name not in collected]
+    # 两侧都归一成裸文件名再比：collected 可能是
+    # ``.sandbox/<thread>/round-N/test_x.py``，expected 是 ``test_x.py``。
+    collected_names = {_acceptance_name(name) for name in collected if _acceptance_name(name)}
+    missing = [name for name in expected if _acceptance_name(name) not in collected_names]
     if not missing:
         return None
 
@@ -1018,7 +1040,14 @@ def make_gpt_refine_node(
         gate = _acceptance_gate(state)
         if gate is not None:
             revised = RevisedPlan(
-                feedback=revised.feedback,
+                # feedback 也要一起改：它和 reason 是给不同读者的同一件事
+                # （feedback 给人看，reason 给下游节点看）。只改 reason 会让
+                # 状态里出现"feedback 说代码有问题、reason 说缺文件"的自相矛盾。
+                # 模型的原分析仍然保留，只是被标明为已被硬校验推翻。
+                feedback=(
+                    f"{gate['reason']}\n"
+                    f"（模型自评已被硬校验改判，仅供参考：{_clip(revised.feedback, 400)}）"
+                ),
                 patches=revised.patches
                 or [
                     Patch(target=name, action=f"按需求原文补写 {name} 并让 pytest 收集到它")

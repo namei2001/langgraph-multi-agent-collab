@@ -203,7 +203,12 @@ def _split_by_filename_labels(text: str) -> list[tuple[str, str]]:
     marks: list[tuple[int, str, int]] = []  # (标签行号, 文件名, 标签占几行)
     prose_starts: list[int] = []  # 纯说明小节的起始行（不是文件名）
     for index, line in enumerate(lines):
-        name = _label_name(line) or _banner_name(line) or _labelled_name(line)
+        name = (
+            _label_name(line)
+            or _banner_name(line)
+            or _labelled_name(line)
+            or _path_decl_name(line)
+        )
         if name:
             marks.append((index, name, 1))
             continue
@@ -239,6 +244,76 @@ def _split_by_filename_labels(text: str) -> list[tuple[str, str]]:
 # 标签行前面常带一句人话（"已创建 "、"下面是 "），但不会带这些代码符号。
 _CODE_PUNCT = set("=(){}[]\"'`")
 
+# 代码语句里必然出现的词。实测踩过：``if lease.state is LeaseState.RESERVED:``
+# 被当成文件标签，源码被腰斩、还多出 ``LeaseState.RESERVED`` 这种垃圾文件。
+# 前缀里出现这些词就判定"这是代码，不是标签"。
+_CODE_KEYWORDS = (
+    " is ",
+    " not ",
+    " and ",
+    " or ",
+    " in ",
+    " if ",
+    " elif ",
+    " else",
+    " for ",
+    " while ",
+    " return",
+    " assert ",
+    " except",
+    " raise ",
+    " with ",
+    " lambda ",
+    " case ",
+    " pass",
+    " break",
+    " continue",
+    " yield ",
+    " del ",
+    " global ",
+    " None",
+    " True",
+    " False",
+    "==",
+    "!=",
+    ">=",
+    "<=",
+    ":=",
+)
+
+
+def _plausible_filename(name: str) -> bool:
+    """判断 ``name`` 长得像文件名（而不是 ``LeaseState.RESERVED`` 这类代码片段）。
+
+    真正的后缀是小写字母（``py`` / ``json`` / ``yml`` / ``rs``）；枚举成员、
+    常量名是整段大写的，靠这条就能挡掉。大写但确实常见的后缀（``MD``）
+    走白名单放行，避免误伤。
+    """
+    candidate = (name or "").strip()
+    if not candidate or "." not in candidate:
+        return False
+    stem, _dot, suffix = candidate.rpartition(".")
+    if not stem or not suffix:
+        return False
+    if not suffix.isalpha() or len(suffix) > 8:
+        return False
+    if suffix.islower():
+        return True
+    known = {value.lstrip(".") for value in _LANGUAGE_SUFFIX.values()} | {"md"}
+    return suffix.lower() in known
+
+
+def _looks_like_code(line: str) -> bool:
+    """粗判这一行是 Python 语句而不是"文件名标签行"。
+
+    宁可漏判一个畸形标签（退回裸源码处理，最多被切成一个文件），也不要误判
+    一行代码（会把源码腰斩，还凭空造出 ``LeaseState.RESERVED`` 这种文件）。
+    """
+    if any(ch in _CODE_PUNCT for ch in line):
+        return True
+    padded = f" {line.strip()} "
+    return any(word in padded for word in _CODE_KEYWORDS)
+
 # RST 式下划线标题：``intervals_merge.py`` 单独一行，下一行整行 ``-----``
 _UNDERLINED_TITLE_RE = re.compile(r"^[ \t]*`?([A-Za-z0-9_][A-Za-z0-9_.\-/]*\.[A-Za-z0-9]{1,8})`?[ \t]*$")
 _UNDERLINE_RE = re.compile(r"^[ \t]*([=\-~^_*])\1{2,}[ \t]*$")
@@ -257,14 +332,24 @@ def _label_name(line: str) -> str:
     实测两种写法都存在：``safe_divide.py:`` 独占一行，或
     ``已创建 safe_divide.py：``（中文冒号 + 前缀说明）。前缀里一旦出现
     ``=`` ``(`` 引号之类的代码符号，就认为它是代码而不是标签。
+
+    实测还踩过更隐蔽的一种：``if lease.state is LeaseState.RESERVED:``
+    前缀里没有任何符号，文件名位置又是一个合法的 ``X.Y`` 形态，于是整行被
+    当成标签，源码从中间被切开、多出 ``LeaseState.RESERVED`` 这种垃圾文件。
+    所以这里叠三道检查：代码符号、代码关键字、后缀必须像真扩展名。
     """
     match = _FILENAME_LABEL_RE.match(line)
     if not match:
         return ""
     prefix = match.group(1).strip()
+    name = match.group(2)
     if any(ch in _CODE_PUNCT for ch in prefix):
         return ""
-    return match.group(2)
+    if _looks_like_code(prefix):
+        return ""
+    if not _plausible_filename(name):
+        return ""
+    return name
 
 
 def _banner_name(line: str) -> str:
@@ -277,8 +362,24 @@ def _banner_name(line: str) -> str:
     for pattern in (_FILENAME_BANNER_RE, _BARE_BANNER_RE):
         match = pattern.match(line)
         if match:
-            return match.group(1)
+            return match.group(1) if _plausible_filename(match.group(1)) else ""
     return ""
+
+
+def _path_decl_name(line: str) -> str:
+    """``# path: a.py`` 这种块内路径声明，也当成文件分隔符。
+
+    这条以前只被 ``_hint_name`` 用来"给单个块取名"，不参与切块。实测模型
+    交付多文件时就用它分隔（``_deliver.txt`` 里两个 ``# path:`` 各起一个文件），
+    不参与切块会把源码和测试粘成一个文件，pytest 收集必失败。
+
+    只认**独占一行**的注释式声明；``x = "# path: a.py"`` 这类字符串不算。
+    """
+    match = _PATH_HINT_RE.match(line)
+    if not match:
+        return ""
+    name = match.group(1).strip().strip("\"'`")
+    return name if _plausible_filename(name) else ""
 
 
 def _underlined_name(lines: list[str], index: int) -> str:
@@ -293,7 +394,9 @@ def _underlined_name(lines: list[str], index: int) -> str:
     if not _UNDERLINE_RE.match(lines[index + 1]):
         return ""
     match = _UNDERLINED_TITLE_RE.match(lines[index])
-    return match.group(1) if match else ""
+    if not match:
+        return ""
+    return match.group(1) if _plausible_filename(match.group(1)) else ""
 
 
 def _labelled_name(line: str) -> str:
@@ -305,7 +408,9 @@ def _labelled_name(line: str) -> str:
     SyntaxError（第 1 行是中文散文）。
     """
     match = _LABELLED_NAME_RE.match(line)
-    return match.group(1) if match else ""
+    if not match:
+        return ""
+    return match.group(1) if _plausible_filename(match.group(1)) else ""
 
 
 def _section_name(line: str) -> bool:
