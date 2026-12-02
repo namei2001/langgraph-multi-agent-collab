@@ -62,16 +62,26 @@
 | `replan_full` | 方向不认可，推翻原路径重新规划 |
 | `retry_more` | 修复轮次耗尽后追加轮次，轮数由 `extra_retries` 指定（默认 1） |
 | `stop` | 终止，按 `force_stop` 结束流程 |
-| `replan` | **仅用于 `human_escalation` 挂起**：复核把失败归因到输入（缺关键前提），人工补充后让规划层重做方案 |
+| `replan` | `human_escalation` / `retry_exhausted_interrupt` / `plan_budget_interrupt` 挂起时回到规划层重做方案 |
 | `retry` | **仅用于 `human_escalation` 挂起**：判定问题确实在执行层，绕过规划直接再执行一次 |
+| `execute` | **仅用于 `plan_budget_interrupt` 挂起**：按当前计划执行，不再追加规划预算 |
 
 `revise_partial` / `replan_full` / `replan` 的 `comment` 会作为修改意见传给规划模型，建议必填。
 `plan_mode`（`partial` / `full`）用来指定规划层走局部调整还是推翻技术路径，
 缺省按动作推断（`revise_partial` → `partial`，其余 → `full`）。
 
-`human_escalation` 与修复轮次耗尽是两种不同的挂起：前者是"问题出在输入，再返工也没用"，
-只能补前提（`replan`）或放弃（`stop`）；后者是"修不动了，要不要加预算"（`retry_more` / `stop`）。
-工具返回的摘要会写明是哪一种，别把两者的动作混用。
+三种挂起的语义要分清，别把动作混用：
+
+- `human_escalation` —— "问题出在输入，再返工也没用"，只能补前提（`replan`）或放弃（`stop`）。
+- `retry_exhausted_interrupt` —— "修不动了，要不要加预算"。既可以只加修复轮次（`retry_more`），
+  也可以带着意见回规划层改计划（`revise_partial` / `replan_full`，会自动追加一轮规划预算），
+  还可以 `stop`。
+- `plan_budget_interrupt` —— "计划改不动了"，按现状执行（`execute`）、追加一轮规划预算（`replan`）
+  或 `stop`。
+
+> 后端这两种预算断点的载荷 `stage` 分别是 `gpt_refine`（沿用它所在节点的阶段名）和
+> `human_approval`（另带 `requested_action` 字段）。插件按这两个特征把它们翻译成
+> 上面的语义标签，工具摘要会写明是哪一种。
 
 ### `langgraph_collab_get_models`
 
@@ -143,11 +153,14 @@ $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_schema_check.mjs"
 # 2) 工具单元测试：替身 fetch，钉住 URL/方法/请求体/摘要/错误透传
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_model_tools.mjs"
 
-# 3) 端到端：需要后台起着 backend/_plugin_e2e_server.py（脚本化假模型）
+# 3) 断点文案测试：三类断点的 stage/字段组合，钉住标签与可选动作提示
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_pending_labels.mjs"
+
+# 4) 端到端：需要后台起着 backend/_plugin_e2e_server.py（脚本化假模型）
 $env:ENDPOINT="http://127.0.0.1:8031"
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_e2e.mjs"
 
-# 4) 归因挂起的端到端：后端要以 E2E_SCENARIO=escalation 启动
+# 5) 归因挂起的端到端：后端要以 E2E_SCENARIO=escalation 启动
 $env:ENDPOINT="http://127.0.0.1:8043"
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_e2e_escalation.mjs"
 ```

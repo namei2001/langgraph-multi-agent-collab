@@ -245,7 +245,7 @@ thread 不存在返回 404，已跑完返回 409，避免 `Command(resume=...)` 
 cd backend && pytest -v
 ```
 
-测试全部使用假模型（`fakes.py`）与真实子进程 pytest，不联网、不需要 API 密钥（共 345 例）：
+测试全部使用假模型（`fakes.py`）与真实子进程 pytest，不联网、不需要 API 密钥（共 350 例）：
 
 - `test_structured_output.py`（31）— 提示词注入、推理段落/围栏剥离、多候选 JSON 提取与截断检测、Pydantic 校验报错、空响应诊断
 - `test_sandbox.py`（59）— 产物还原（围栏/文件名标签/注释横幅/裸横幅/带 FILE 标签的横幅/标签词前置的 `文件：x.py`/RST 标题/`# path:` 路径声明/裸源码）、说明小节截断、枚举成员不被误当文件名、`# path:` 多文件切块、文件名安全、沙箱真实跑 pytest 的通过/失败/超时/跳过、无测试可跑时的"不适用"语义、回填口径、每轮落盘前清理同目录残留、`--collect-only` 证据
@@ -256,7 +256,7 @@ cd backend && pytest -v
 - `test_final_alignment.py`（14）— 字段口径、修复回写保留原始日志、提示词透传、审批路由（含规划预算耗尽转人工决策）
 - `test_convergence_fallback.py`（13）— 双条件客观收敛的优先级与兜底、超限后按最近归因选重试起点
 - `test_graph_flow.py`（11）— 真实 LangGraph 运行时的全链路、分级回环、二次中断、规划预算挂着等人工定夺、跨进程恢复
-- `test_recovery_paths.py`（23）— 人工卡点保护（`plan_origin` 的 `user_revise` 在人工未放行时不被归因改写覆盖）、规划预算断点的 execute/replan/stop 三分支与决策词归一、修复预算耗尽断点支持 `revise_partial`/`replan_full`/`replan`/`retry_more`、`human_comment` 清空前的审计留痕、`reasoning_effort` 透传与空正文诊断
+- `test_recovery_paths.py`（28）— 人工卡点保护（`plan_origin` 的 `user_revise` 在人工未放行时不被归因改写覆盖）、规划预算断点的 execute/replan/stop 三分支与决策词归一、修复预算耗尽断点支持 `revise_partial`/`replan_full`/`replan`/`retry_more`、两个预算断点对称的 `human_comment` 审计留痕（含"穿过后一轮归因清空仍保留"）、`reasoning_effort` 透传与空正文诊断
 - `test_server_api.py`（27）— 6 个核心端点（另有 2 个模型配置端点由 `test_models_endpoint.py` 覆盖），含 404/409/422/503 与 SSE 事件序列，含 `human_escalation` 挂起后的 `replan` 续跑
 - `test_models_config.py`（8）— 三个模型角色按缺失密钥独立降级（缺一个不拖死另外两个）
 - `test_models_endpoint.py`（25）— `GET`/`PATCH /config/models`：快照结构与"绝不含密钥"、单字段热更新、注释保留、跨角色隔离、非法参数 422、缺密钥单角色降级、行级改写安全网
@@ -344,6 +344,11 @@ done/fix/exhausted 三分支）——这也是既有测试能一字不改通过�
 规划预算继续改，写 `extra_plan_budget`）或 `stop`。两个预算断点的语义是分开的：
 `retry_exhausted_interrupt` 问"要不要加钱继续修"，`plan_budget_interrupt` 问"计划改不动了，
 按现状执行还是加预算继续改"。
+
+两个断点写 `human_comment_audit` 的口径必须一致：人工在这两处（以及修复预算断点的
+`retry_more`）写下的意见都会先追加一条 `[修复预算耗尽断点] …` / `[修复预算耗尽断点·追加轮次] …` /
+`[规划预算耗尽断点] …` 的流水。原因是 `human_comment` 会被后续的归因修订清空，
+而人工的约束往往跨多版都成立，只存一份会被覆盖掉。审计流水只增不改，也不参与任何路由判断。
 
 `max_local_retries` 的口径是"**容忍几次连续执行层失败**"，不是"第几次失败就升级"。
 取 3 表示前两轮继续在实现层修（正常的两步修复不该被升级打断），第三轮仍失败才抬到

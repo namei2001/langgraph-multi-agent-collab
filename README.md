@@ -75,7 +75,7 @@ DSH-LG/
 │       ├── start.py               #   统一入口：加载 .env → 起 uvicorn
 │       ├── run-backend.cmd        #   Windows 手动启动
 │       ├── .env.example           #   密钥占位符（复制成 .env 使用）
-│       ├── test_*.py              #   15 个测试文件，345 例
+│       ├── test_*.py              #   15 个测试文件，350 例
 │       ├── _acceptance.py         #   端点验收（9 项）
 │       ├── _edge_cases.py         #   边界探测（7 项）
 │       ├── _live_check.py         #   真实 API：思考模式下的结构化输出
@@ -100,6 +100,7 @@ DSH-LG/
 │   ├── USAGE.md                   #   面向终端用户的操作指南
 │   ├── _schema_check.mjs          #   用 DSH 自己的校验函数验证 schema
 │   ├── _test_model_tools.mjs      #   替身 fetch 钉住两个模型工具（32 断言）
+│   ├── _test_pending_labels.mjs   #   三类断点的展示文案与可选动作（16 断言）
 │   ├── _e2e.mjs                   #   插件 → HTTP 全链路（33 断言）
 │   └── _e2e_escalation.mjs        #   归因挂起 → replan → 收敛（20 断言）
 └── docs/guides/                   # 设计文档归档（6 份迭代版本，见其 README）
@@ -218,7 +219,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File service\remove-autostart.ps1
 | --- | --- | --- |
 | [dslg-plugin/USAGE.md](dslg-plugin/USAGE.md) | **终端用户** | 首次配置、日常四步流程、8 种审批动作话术、常见报错速查 |
 | [dslg-plugin/README.md](dslg-plugin/README.md) | 插件开发者 | 工具声明、endpoint 配置、安装与自测命令 |
-| [langgraph-collab/backend/README.md](langgraph-collab/backend/README.md) | 后端开发者 | 8 个端点、8 个节点、配置项、结构化输出、沙箱执行、收敛语义、345 例测试清单 |
+| [langgraph-collab/backend/README.md](langgraph-collab/backend/README.md) | 后端开发者 | 8 个端点、8 个节点、配置项、结构化输出、沙箱执行、收敛语义、350 例测试清单 |
 | [langgraph-collab/backend/service/README.md](langgraph-collab/backend/service/README.md) | 运维 | 自启动参数表、任务配置、日志位置、排查表 |
 | [docs/guides/README.md](docs/guides/README.md) | 想追设计过程的人 | 6 份设计文档的版本关系；**建议只读最终版 `-4`** |
 
@@ -226,7 +227,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File service\remove-autostart.ps1
 
 ```bash
 cd langgraph-collab/backend
-pytest -v                     # 345 passed
+pytest -v                     # 350 passed
 ```
 
 全部使用假模型（`fakes.py`）与真实子进程 pytest，不联网、不需要 API 密钥。
@@ -240,7 +241,7 @@ pytest -v                     # 345 passed
 | `test_requirement_brief.py` | 27 | 需求摘要裁剪、三处下游提示词注入、验收文件硬校验（含 `--collect-only` 节点 id 前缀归一化）、沙箱元数据进状态、整图收敛/不收敛对照 |
 | `test_service_scripts.py` | 26 | `.cmd` 纯 ASCII、`.ps1` 带 BOM、无写死盘符/用户名、无密钥、参数默认值、`Limited` 与不限时限 |
 | `test_models_endpoint.py` | 25 | `GET`/`PATCH /config/models`：快照结构与"绝不含密钥"、单字段热更新、注释保留、跨角色隔离、非法参数 422、行级改写安全网 |
-| `test_recovery_paths.py` | 23 | 人工卡点保护（未放行的 `user_revise` 不被归因改写覆盖）、规划预算断点三分支与决策词归一、修复预算耗尽断点接受 `revise_partial`/`replan_full`、`human_comment` 审计留痕、`reasoning_effort` 透传与空正文诊断 |
+| `test_recovery_paths.py` | 28 | 人工卡点保护（未放行的 `user_revise` 不被归因改写覆盖）、规划预算断点三分支与决策词归一、修复预算耗尽断点接受 `revise_partial`/`replan_full`、两个预算断点对称的 `human_comment` 审计留痕（含"穿过后一轮归因清空仍保留"）、`reasoning_effort` 透传与空正文诊断 |
 | `test_final_alignment.py` | 14 | 字段口径、修复回写保留原始执行日志、提示词透传、审批路由（含规划预算耗尽转人工决策） |
 | `test_convergence_fallback.py` | 13 | 双条件客观收敛的优先级、过期报错不拖回 fix、`force_stop` 短路、超限后按归因选重试起点 |
 | `test_provider_routing.py` | 12 | provider 路由、网关密钥跨角色复用、思考模式开关 |
@@ -259,6 +260,9 @@ $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_schema_check.mjs"
 
 # 工具单元测试：替身 fetch，钉住 URL/方法/请求体/摘要/错误透传（32 项）
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_model_tools.mjs"
+
+# 断点文案测试：三类断点的 stage/字段组合，钉住标签与可选动作提示（16 项）
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_pending_labels.mjs"
 ```
 
 需要真后端的端到端脚本：`_e2e.mjs`（33 断言，配 `backend/_plugin_e2e_server.py`
