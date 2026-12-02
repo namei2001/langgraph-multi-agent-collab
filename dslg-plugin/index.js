@@ -35,6 +35,24 @@ const STAGE_LABELS = {
 }
 
 /**
+ * 断点载荷里的 `stage` → 语义标签键的别名表。
+ *
+ * 后端有两类断点复用了别的节点的 stage，靠载荷里的独有字段区分：
+ *
+ * - 规划预算耗尽（`make_plan_budget_interrupt_node`）发 `stage="human_approval"`
+ *   外加独有字段 `requested_action`；
+ * - 修复预算耗尽（`retry_exhausted_interrupt_node`）发 `stage="gpt_refine"`
+ *   （该节点本体的 interrupt 原样沿用上级阶段名），载荷里没有专属标记。
+ *
+ * 这里的映射只在 `describePending` 里用（即只在"真的停下了、等人工决策"时
+ * 生效），所以 `gpt_refine` 作为断点阶段不会和普通进度事件混淆：普通
+ * `gpt_refine` 只会出现在 progress 流里，不会出现在 pending_approval 里。
+ */
+const INTERRUPT_STAGE_ALIASES = {
+  gpt_refine: 'retry_exhausted_interrupt',
+}
+
+/**
  * Canonical output for both tools: a small envelope plus the backend payload.
  *
  * `data` carries the untouched response body so the Agent can read fields the
@@ -81,8 +99,11 @@ function describeSteps(plan) {
 
 /** Turn one interrupt payload into the text the user must decide on. */
 function describePending(payload) {
-  const stage = payload?.stage
-  const label = STAGE_LABELS[stage] ?? stage ?? '未知阶段'
+  const rawStage = payload?.stage
+  // 复用别的节点 stage 的断点，先归一到语义键再取标签与分支，
+  // 否则会落进普通进度阶段的分支里（修复预算耗尽就吃过这个亏）。
+  const stage = INTERRUPT_STAGE_ALIASES[rawStage] ?? rawStage
+  const label = STAGE_LABELS[stage] ?? rawStage ?? '未知阶段'
   const lines = [`流程停在「${label}」，需要人工决策。`]
 
   if (stage === 'human_approval' && payload?.requested_action) {
@@ -122,10 +143,18 @@ function describePending(payload) {
     lines.push(
       '可选动作：replan（补充前提后由规划层重做方案，可传 plan_mode）或 stop（终止交付）。',
     )
-  } else if (stage === 'gpt_refine') {
+  } else if (stage === 'retry_exhausted_interrupt') {
+    // 修复预算耗尽：后端既能加修复轮次，也能带着意见回规划层再改计划。
+    // 只列 retry_more/stop 会把人引向"要么硬修要么放弃"，实测有效的中途
+    // 改计划通路就被文案藏掉了。
     lines.push(`修复已达上限（${payload.iterations ?? '?'} 次），仍有未消化的报错。`)
     if (payload.error) lines.push(`最新报错：${payload.error}`)
-    lines.push('可选动作：retry_more（追加修复轮次）或 stop（终止交付）。')
+    const patches = Array.isArray(payload.remaining_patches) ? payload.remaining_patches : []
+    if (patches.length) lines.push(`待修补丁 ${patches.length} 个。`)
+    lines.push(
+      '可选动作：retry_more（追加修复轮次）、revise_partial（保留方向、回到规划层微调计划）、replan_full（回到规划层重做技术路径；replan 是它的别名）、stop（终止交付）。',
+    )
+    lines.push('其中 revise_partial / replan_full 会自动追加一轮规划预算，不需要另行申请。')
   }
 
   lines.push('确认后用 langgraph_collab_approve 提交决策。')
@@ -301,7 +330,7 @@ export function apply(ctx, config) {
   ctx.tools.register({
     name: 'langgraph_collab_approve',
     description:
-      'Resume a collaboration run that is waiting for a decision. Use approve to execute the plan as-is, revise_partial when the direction is right but steps need adjustment, replan_full when the technical path is wrong. When the run stops on stage human_escalation (the reviewer attributed the failure to the input rather than the execution), answer with replan to have the planner redo the approach, or stop to end the run. When it reports that fix attempts are exhausted, use retry_more or stop instead. When it reports that the planning budget is used up, use execute to run the current plan as-is, replan for one more planning round, or stop.',
+      'Resume a collaboration run that is waiting for a decision. Use approve to execute the plan as-is, revise_partial when the direction is right but steps need adjustment, replan_full when the technical path is wrong. When the run stops on stage human_escalation (the reviewer attributed the failure to the input rather than the execution), answer with replan to have the planner redo the approach, or stop to end the run. When it reports that fix attempts are exhausted, either add fix rounds with retry_more, send it back to planning with revise_partial or replan_full (both add one planning round automatically), or stop. When it reports that the planning budget is used up, use execute to run the current plan as-is, replan for one more planning round, or stop.',
     parameters: {
       type: 'object',
       properties: {

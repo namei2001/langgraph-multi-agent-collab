@@ -1018,6 +1018,13 @@ def make_plan_budget_interrupt_node():
         }
         if comment:
             out["human_comment"] = comment
+            # 与修复预算耗尽断点保持同一套审计语义：人工在断点写下的约束
+            # 往往跨多版都成立，而 human_comment 会在下一次归因修订清空前
+            # 被更新或被覆盖，先追加一份只增不改的流水，事后才追溯得回来。
+            out["human_comment_audit"] = (
+                f"{str(state.get('human_comment_audit') or '').rstrip()}\n"
+                f"[规划预算耗尽断点] {comment}"
+            ).strip()
         if action == "replan_full":
             out["plan_mode"] = "full"
         elif action == "revise_partial":
@@ -1588,6 +1595,11 @@ def retry_exhausted_interrupt_node(state: CollaborationState) -> dict:
         out = {"extra_retries": state.get("extra_retries", 0) + extra}
         if comment:
             out["human_comment"] = comment
+            # 同一类留痕：这条意见在后续归因修订里同样会被清掉。
+            out["human_comment_audit"] = (
+                f"{str(state.get('human_comment_audit') or '').rstrip()}\n"
+                f"[修复预算耗尽断点·追加轮次] {comment}"
+            ).strip()
         return out
 
     if raw_action and raw_action != "stop":

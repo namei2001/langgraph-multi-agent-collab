@@ -268,6 +268,27 @@ def test_retry_exhausted_retry_more_still_extends_fix_budget():
     assert out == {"extra_retries": 3}
 
 
+def test_retry_exhausted_retry_more_audits_comment():
+    """``retry_more`` 带意见时同样要留痕，别只在"回到规划层"那条路上写。
+
+    这条意见和往回规划的意见性质一样：都是人工给的要求，都会在下一轮归因
+    修订里被 ``human_comment`` 的覆盖清掉。
+    """
+    with mock_interrupt(
+        iter([{"action": "retry_more", "extra_retries": 2, "comment": "只改边界判定"}])
+    ):
+        out = retry_exhausted_interrupt_node(
+            {"plan": _plan(), "iterations": 3, "extra_retries": 1,
+             "human_comment_audit": "[规划预算耗尽断点] 早前的意见"}
+        )
+    assert out["extra_retries"] == 3
+    assert out["human_comment"] == "只改边界判定"
+    audit = out["human_comment_audit"]
+    # 追加而非覆盖：早先那条流水还在，新的一条接在后面。
+    assert audit.index("[规划预算耗尽断点] 早前的意见") < audit.index("只改边界判定")
+    assert "[修复预算耗尽断点·追加轮次]" in audit
+
+
 def test_retry_exhausted_stop_terminates():
     for raw in ({"action": "stop"}, "stop", None, {}):
         with mock_interrupt(iter([raw])):
@@ -350,6 +371,89 @@ def test_no_audit_entry_when_comment_is_empty():
         }
     )
     assert "human_comment_audit" not in out
+
+
+def test_plan_budget_node_replan_writes_comment_audit():
+    """规划预算耗尽断点选 replan 时，人工意见同样要进审计流水。
+
+    这里曾与 ``retry_exhausted_interrupt`` 不对称：那个断点写
+    ``human_comment_audit``，这个断点只写 ``human_comment``。后果是人工在
+    规划预算断点写下的约束，会在下一次归因修订清空 ``human_comment`` 时
+    无声消失——两个断点问的都是"还要不要继续改"，留痕口径必须一致。
+    """
+    node = make_plan_budget_interrupt_node()
+    with mock_interrupt(iter([{"action": "replan", "comment": "两条硬性条件不得缩减"}])):
+        out = node(
+            {
+                "plan": _plan(5),
+                "plan_iterations": 5,
+                "human_action": "revise_partial",
+                "extra_plan_budget": 1,
+            }
+        )
+    assert out["human_comment"] == "两条硬性条件不得缩减"
+    assert "[规划预算耗尽断点] 两条硬性条件不得缩减" in out["human_comment_audit"]
+
+
+def test_plan_budget_audit_appends_to_existing_history():
+    """审计是追加不是覆盖：更早的断点留下的流水要保住。"""
+    node = make_plan_budget_interrupt_node()
+    with mock_interrupt(iter([{"action": "replan", "comment": "第二条意见"}])):
+        out = node(
+            {
+                "plan": _plan(3),
+                "plan_iterations": 3,
+                "human_action": "revise_partial",
+                "human_comment_audit": "[修复预算耗尽断点] 第一条意见",
+            }
+        )
+    audit = out["human_comment_audit"]
+    assert "第一条意见" in audit
+    assert "第二条意见" in audit
+    assert audit.index("第一条意见") < audit.index("第二条意见")
+
+
+def test_plan_budget_replan_without_comment_keeps_audit_untouched():
+    """没写意见时不该凭空造审计记录，也不该重写已有流水。"""
+    node = make_plan_budget_interrupt_node()
+    with mock_interrupt(iter([{"action": "replan"}])):
+        out = node(
+            {
+                "plan": _plan(3),
+                "plan_iterations": 3,
+                "human_action": "revise_partial",
+                "human_comment_audit": "已有流水",
+            }
+        )
+    assert "human_comment_audit" not in out
+
+
+def test_plan_budget_audit_survives_the_next_attribution_clear():
+    """断点留痕要能穿过后续的归因清空，最终仍留在 state 里。
+
+    这是 P2 真正要防的场景：人工在规划预算断点写下约束 → 计划被打回归因修订
+    → ``human_comment`` 被清空。审计流水若没写，这句话就再也找不回来了。
+    """
+    budget_node = make_plan_budget_interrupt_node()
+    with mock_interrupt(iter([{"action": "replan", "comment": "不得引入后台线程"}])):
+        budget_out = budget_node(
+            {"plan": _plan(4), "plan_iterations": 4, "human_action": "revise_partial"}
+        )
+
+    # 模拟 LangGraph 的 state 合并：节点只返回增量字段。
+    state = {
+        "messages": [{"role": "user", "content": "需求"}],
+        "plan": _plan(4),
+        "plan_origin": "attribution",
+        "human_comment": budget_out["human_comment"],
+        "human_comment_audit": budget_out["human_comment_audit"],
+    }
+    planner = make_gemini_plan_node(FakeModels(gemini=[_plan(version=5)]).gemini)
+    plan_out = planner(state)
+
+    assert plan_out["human_comment"] == ""
+    assert "不得引入后台线程" in plan_out["human_comment_audit"]
+    assert "[规划预算耗尽断点]" in plan_out["human_comment_audit"]
 
 
 # ------------------------------------------------- 推理预算与空正文兜底
