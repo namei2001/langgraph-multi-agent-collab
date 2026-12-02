@@ -170,6 +170,7 @@ def extract_blocks(text: str) -> list[tuple[str, str]]:
     2. **文件名标签行**——``safe_divide.py:`` 单独一行，下一段代码属于它。
        DeepSeek 在提示词要求"给出多个文件"时就是这种格式，没有围栏也没有
        ``# path:``，只按裸源码处理会把两个文件粘成一个，pytest 必然报错；
+       具体认哪几种写法见 ``_split_by_filename_labels``；
     3. **裸源码**——整段作为一个 Python 文件。
     """
     if not text or not text.strip():
@@ -197,7 +198,8 @@ def _split_by_filename_labels(text: str) -> list[tuple[str, str]]:
     2. ``# === safe_divide.py ===``（注释横幅）；
     3. ``intervals_merge.py`` 下面跟一整行 ``-----``（RST 式下划线标题）——
        这种既没有冒号也不在注释里，只按前两种识别会把两个文件粘成一个；
-    4. ``文件：safe_divide.py``（标签词前置，冒号在文件名前面）。
+    4. ``文件：safe_divide.py``（标签词前置，冒号在文件名前面）；
+    5. ``# path: safe_divide.py``（独占一行的路径声明）。
     """
     lines = text.splitlines()
     marks: list[tuple[int, str, int]] = []  # (标签行号, 文件名, 标签占几行)

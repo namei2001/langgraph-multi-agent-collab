@@ -245,7 +245,15 @@ def message_diagnostics(message: Any) -> str:
         return ""
     hint = ""
     if finish == "length" and reasoning:
-        hint = "；推理吃满了 max_tokens，没有剩余额度写正文，请调大该角色的 max_tokens"
+        # 给出可直接照做的两个动作：加预算，或者让它少想。
+        # 只说"请调大 max_tokens"在有硬上限的账号上会让人卡住。
+        hint = (
+            "；推理吃满了 max_tokens，没有剩余额度写正文："
+            "调大该角色 max_tokens（推理模型建议 ≥ 32768），"
+            "或在 config.yaml 里给该角色设 reasoning_effort: low 压缩思考量"
+        )
+    elif finish == "length":
+        hint = "；响应被 max_tokens 截断，请调大该角色 max_tokens"
     return "（" + "，".join(bits) + hint + "）"
 
 

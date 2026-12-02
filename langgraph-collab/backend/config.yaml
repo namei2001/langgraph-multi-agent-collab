@@ -73,6 +73,11 @@ models:
     # 注意：这里刻意不关闭 thinking。DeepSeek 官方模型默认开思考，
     # 而 thinking 模式不支持 tool_choice，所以结构化输出走"提示词约束 + 正文解析"
     # （见 structured.py），不再用 with_structured_output。
+    #
+    # 如果账号的 max_tokens 有硬上限、加不上去，用下面这行代替调大预算：
+    # 它不禁用思考，只压缩思考量（实测 14174 → 6691 reasoning tokens，
+    # 正文反而更长）。留空即用提供方默认。
+    # reasoning_effort: low
 
 # 受控执行沙箱：把模型产物落到隔离目录里真实跑 pytest，用真实结果回填
 # ExecutionReport / FixReport，而不是听模型自报"我修好了"。

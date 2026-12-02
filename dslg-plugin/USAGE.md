@@ -171,16 +171,17 @@ service\run-backend.cmd
 - **方案层缺陷**：打回 `gemini_plan` 重新规划，并**跳过重复审核与审批**（自动返工不打断人）；
 - **需求前提缺失**：触发 `human_escalation` 人工挂起，等你补充前提。
 
-`langgraph_collab_approve` 支持 **7 种审批动作**，各自适用于不同的挂起阶段：
+`langgraph_collab_approve` 支持 **8 种审批动作**，各自适用于不同的挂起阶段：
 
 | action | 含义 | 适用挂起阶段 | 需要的参数 |
 |---|---|---|---|
 | `approve` | 放行，按当前计划执行 | `human_approval` | 可选 `comment` |
 | `revise_partial` | 方向认可，只让 Gemini 微调步骤（版本 +1） | `human_approval` | **`comment`（建议必填）**，可选 `plan_mode` |
 | `replan_full` | 方向不认可，推翻原路径重规划 | `human_approval` | **`comment`（建议必填）**，可选 `plan_mode` |
-| `replan` | 补充前提后让规划层重做方案 | `human_escalation` | `comment`，可选 `plan_mode`（`partial`/`full`） |
+| `replan` | 补充前提后让规划层重做方案 | `human_escalation`、`retry_exhausted_interrupt`、`plan_budget_interrupt` | `comment`，可选 `plan_mode`（`partial`/`full`） |
 | `retry` | 判定问题在执行层，绕过规划再执行一次 | `human_escalation` | 可选 `comment` |
 | `retry_more` | 修复耗尽后追加轮次 | `retry_exhausted_interrupt` | `extra_retries`（默认 1） |
+| `execute` | 按当前计划执行，不再追加规划预算 | `plan_budget_interrupt` | 可选 `comment` |
 | `stop` | 终止，按 `force_stop` 结束 | 三个阶段均可用 | — |
 
 `plan_mode` 取值 `partial`（局部调整）/ `full`（推翻技术路径），缺省按动作推断。

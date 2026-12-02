@@ -310,10 +310,27 @@ def test_route_after_approval_routes_partial_and_full():
     assert router({"human_action": "replan_full", "plan_iterations": 1}) == "replan_full"
 
 
-def test_route_after_approval_forces_execute_when_plan_budget_exhausted():
-    """规划次数耗尽时即便人工要求重构也只能放行，保证回环有出口。"""
+def test_route_after_approval_escalates_to_budget_interrupt_when_exhausted():
+    """规划次数耗尽时人工要求重构不再静默放行，而是进"规划预算耗尽"断点。
+
+    旧行为是 ``return "execute"``——用户的 revise_partial / replan_full 被悄悄
+    改写成"直接照当前计划执行"，审批意见等于被吞掉。现在改为挂到一个显式的
+    决策断点，让人明确选「按现状执行 / 追加预算重规划 / 终止」。
+    """
     router = make_route_after_approval(max_plan_iterations=3)
-    assert router({"human_action": "replan_full", "plan_iterations": 3}) == "execute"
+    assert router({"human_action": "replan_full", "plan_iterations": 3}) == "plan_exhausted"
+    assert router({"human_action": "revise_partial", "plan_iterations": 3}) == "plan_exhausted"
+    # 人工显式追加了预算时，仍应放行到规划节点，不再次进断点。
+    assert (
+        router({"human_action": "revise_partial", "plan_iterations": 3, "extra_plan_budget": 1})
+        == "revise_partial"
+    )
+
+
+def test_route_after_approval_approve_still_executes_when_exhausted():
+    """预算耗尽不影响 approve：人工明确放行时照旧执行。"""
+    router = make_route_after_approval(max_plan_iterations=3)
+    assert router({"human_action": "approve", "plan_iterations": 3}) == "execute"
 
 
 # ------------------------------------------------------------ 执行节点透传

@@ -76,6 +76,8 @@ class ApproveRequest(BaseModel):
             # AMBIGUOUS_INPUT 挂起（human_escalation）后的三种决策
             "replan",
             "retry",
+            # 规划预算耗尽挂起（plan_budget_interrupt）的"按现状执行"
+            "execute",
         ]
     ] = None
     approved: Optional[bool] = None  # 兼容布尔字段：True 等价于 approve
@@ -515,6 +517,8 @@ def describe_models(cfg: dict) -> dict:
             "max_tokens": conf.get("max_tokens"),
             "extra_body": conf.get("extra_body"),
             "disable_thinking": bool(conf.get("disable_thinking", False)),
+            # 推理模型的思考量压缩开关；不禁用思考、只让它少想一点。
+            "reasoning_effort": conf.get("reasoning_effort"),
         }
     return {
         "config_path": str(config_path()),
@@ -637,7 +641,16 @@ async def patch_models(req: ModelPatchRequest, request: Request):
     if isinstance(max_tokens, int) and max_tokens < 4096:
         warnings.append(
             f"max_tokens={max_tokens} 偏低：推理模型（reasoning tokens 与正文共用额度）"
-            "可能把预算全花在思考上、正文为空并抛 LengthFinishReasonError，建议 ≥ 8192"
+            "可能把预算全花在思考上、正文为空并抛 LengthFinishReasonError，建议 ≥ 8192；"
+            "推理模型更推荐 ≥ 32768，或在 config.yaml 里给该角色设 reasoning_effort: low"
+            "（不禁用思考，只压缩思考量）"
+        )
+    elif isinstance(max_tokens, int) and max_tokens < 32768 and not role_view.get("reasoning_effort"):
+        # 不拦，只提示：8192 这种量级能跑通简单任务，但实测复杂任务上
+        # 思考段落会吃满 8192 导致正文为空，排查时很难联想到 token 预算。
+        warnings.append(
+            f"max_tokens={max_tokens} 对推理模型偏紧：实测复杂任务上思考段落可能吃满额度、"
+            "正文为空并报「响应为空」。可调大到 32768，或设 reasoning_effort: low 压制思考量"
         )
     return {
         "status": "updated",

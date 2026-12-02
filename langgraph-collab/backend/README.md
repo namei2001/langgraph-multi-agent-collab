@@ -152,7 +152,9 @@ sandbox:
   注释横幅、`=== x.py ===` 裸横幅（实测首轮产物就这么写，修复轮才补 `#`）、
   `===== FILE: x.py =====` 带标签词的横幅、`文件：x.py` 这种**标签词前置**（冒号在
   文件名前面，行末没有冒号，也没有横幅装饰；实测文字类任务常这么写）、
-  `x.py` + 下一行整行 `-----` 的 RST 标题、以及裸源码。文件名做了白名单校验并拒绝
+  `x.py` + 下一行整行 `-----` 的 RST 标题、`# path: x.py` 独占一行的路径声明
+  （模型最"规范"的写法，早期只用来给单块取名、没参与切块，导致用它交付时多个文件
+  必被粘成一个）、以及裸源码。文件名做了白名单校验并拒绝
   `..` 穿越；推断测试文件归属时会排除标准库模块名（否则
   `from __future__ import annotations` 会把测试文件命名成 `test___future__.py`）。
   另外代码后面常跟「`=== 运行方式 ===`」这类说明小节，它不是文件名但会污染代码，
@@ -188,7 +190,7 @@ uvicorn server:app --host 127.0.0.1 --port 8000
 | --- | --- | --- |
 | GET | `/health` | 健康检查；postgres 分支会真正探活连接池，异常返回 503 |
 | POST | `/submit` | 发起任务，跑到人工审批断点，返回 `pending_approval` 载荷 |
-| POST | `/approve` | 对断点做分级审批：`approve` / `revise_partial` / `replan_full` / `retry_more` / `stop` / `replan` / `retry` |
+| POST | `/approve` | 对断点做分级审批：`approve` / `revise_partial` / `replan_full` / `retry_more` / `stop` / `replan` / `retry` / `execute` |
 | GET | `/state/{thread_id}` | 查看当前状态与待执行节点（`next`） |
 | POST | `/stream-workflow` | SSE 推送各阶段流转 |
 | POST | `/resume-workflow` | SSE 从断点续跑 |
@@ -243,17 +245,18 @@ thread 不存在返回 404，已跑完返回 409，避免 `Command(resume=...)` 
 cd backend && pytest -v
 ```
 
-测试全部使用假模型（`fakes.py`）与真实子进程 pytest，不联网、不需要 API 密钥（共 320 例）：
+测试全部使用假模型（`fakes.py`）与真实子进程 pytest，不联网、不需要 API 密钥（共 345 例）：
 
 - `test_structured_output.py`（31）— 提示词注入、推理段落/围栏剥离、多候选 JSON 提取与截断检测、Pydantic 校验报错、空响应诊断
-- `test_sandbox.py`（59）— 产物还原（围栏/文件名标签/注释横幅/裸横幅/带 FILE 标签的横幅/标签词前置的 `文件：x.py`/RST 标题/裸源码）、说明小节截断、枚举成员不被误当文件名、`# path:` 多文件切块、文件名安全、沙箱真实跑 pytest 的通过/失败/超时/跳过、无测试可跑时的"不适用"语义、回填口径、每轮落盘前清理同目录残留、`--collect-only` 证据
+- `test_sandbox.py`（59）— 产物还原（围栏/文件名标签/注释横幅/裸横幅/带 FILE 标签的横幅/标签词前置的 `文件：x.py`/RST 标题/`# path:` 路径声明/裸源码）、说明小节截断、枚举成员不被误当文件名、`# path:` 多文件切块、文件名安全、沙箱真实跑 pytest 的通过/失败/超时/跳过、无测试可跑时的"不适用"语义、回填口径、每轮落盘前清理同目录残留、`--collect-only` 证据
 - `test_sandbox_integration.py`（10）— 执行与修复节点接沙箱后的真实回填、模型虚报被翻转、与收敛路由联动、修干净后清空已完成 `patches` 并盖 `has_runtime_error`
 - `test_requirement_brief.py`（27）— 需求摘要裁剪（内联验收代码原样保留/正文与代码配额）、三处下游提示词注入、验收文件硬校验（`_expected_acceptance_files` 只认显式 `# path:` 声明、`_acceptance_name` 归一化 `--collect-only` 的节点 id 前缀、`_acceptance_gate` 在未收集/收集报错/不适用时判缺、复核改判 FAIL 且补 patches 与一致的 feedback）、沙箱元数据落进状态、整图收敛与不收敛的对照
 - `test_env_file.py`（7）— `.env` 解析、进程环境优先、启动脚本与 `.env.example` 不含真实密钥
 - `test_attribution_routing.py`（52）— 归因分流：`_resolve_attribution` 的字段补齐与"判 PASS 但客观报错非空"纠偏、五分支路由、连续执行层返工升级（默认容忍 2 轮，第 3 轮升级）、两类误判的边界防护、规划预算闸门、全局轮次闸门、旧式三分支兼容、`human_escalation` 挂起的 replan/retry/stop、上下文瘦身（`_clip` / `_failure_digest` 带 `error_type`）
-- `test_final_alignment.py`（13）— 字段口径、修复回写保留原始日志、提示词透传、审批路由
+- `test_final_alignment.py`（14）— 字段口径、修复回写保留原始日志、提示词透传、审批路由（含规划预算耗尽转人工决策）
 - `test_convergence_fallback.py`（13）— 双条件客观收敛的优先级与兜底、超限后按最近归因选重试起点
-- `test_graph_flow.py`（10）— 真实 LangGraph 运行时的全链路、分级回环、二次中断、跨进程恢复
+- `test_graph_flow.py`（11）— 真实 LangGraph 运行时的全链路、分级回环、二次中断、规划预算挂着等人工定夺、跨进程恢复
+- `test_recovery_paths.py`（23）— 人工卡点保护（`plan_origin` 的 `user_revise` 在人工未放行时不被归因改写覆盖）、规划预算断点的 execute/replan/stop 三分支与决策词归一、修复预算耗尽断点支持 `revise_partial`/`replan_full`/`replan`/`retry_more`、`human_comment` 清空前的审计留痕、`reasoning_effort` 透传与空正文诊断
 - `test_server_api.py`（27）— 6 个核心端点（另有 2 个模型配置端点由 `test_models_endpoint.py` 覆盖），含 404/409/422/503 与 SSE 事件序列，含 `human_escalation` 挂起后的 `replan` 续跑
 - `test_models_config.py`（8）— 三个模型角色按缺失密钥独立降级（缺一个不拖死另外两个）
 - `test_models_endpoint.py`（25）— `GET`/`PATCH /config/models`：快照结构与"绝不含密钥"、单字段热更新、注释保留、跨角色隔离、非法参数 422、缺密钥单角色降级、行级改写安全网
@@ -276,7 +279,8 @@ cd backend && pytest -v
    且回写后的 `execution.errors` 为空
 
 任一条不满足就继续修复；修复次数到 `workflow.max_iterations` 时触发二次 interrupt，
-等待人工选择 `retry_more`（累加 `extra_retries` 再试）或 `stop`（终止交付）。
+等待人工选择 `retry_more`（累加 `extra_retries` 再试）、`revise_partial` / `replan_full`
+（各追加一轮规划预算、带着意见回到规划层）、或 `stop`（终止交付）。
 
 `retry_more` 不再固定回复核节点，而是按最近一次归因换起点（`route_after_exhausted`）：
 
@@ -326,6 +330,20 @@ done/fix/exhausted 三分支）——这也是既有测试能一字不改通过�
 `human`，改名是为了跟 `route_to`/`error_type` 里的 `HUMAN` 区分：前者说"谁改了计划"，
 后者说"失败该交给谁"）。只有 `attribution` 跳过审核与审批；`initial` 与 `user_revise`
 都要完整走 `gpt_review` + `human_approval`。
+
+`user_revise` 的保护带一个条件：`human_approval_node` 无论选 `approve` 还是 `revise_partial`
+都会写 `plan_origin="user_revise"`，所以复核判 FAIL 改写来源时要看 `human_approved`——
+**选中 `revise_partial`/`replan_full`（`human_approved=False`）说明人工刚要求改、还没放行，
+此时不得改成 `attribution`**；选中 `approve`（`human_approved=True`）说明人工已放行，
+之后执行层返工属于自动流程，可以照常改成 `attribution` 走自动返工。
+不加这个区分的话，人工每一次微调指令都会被下一轮复核静默旁路。
+
+规划次数用到 `max_plan_iterations` 时，人工再选 `revise_partial`/`replan_full` 不会被
+静默改成"直接执行"：`route_after_approval` 返回 `plan_exhausted`，流程挂到
+`plan_budget_interrupt` 断点，由人明确选择 `execute`（按现状执行）、`replan`（追加一轮
+规划预算继续改，写 `extra_plan_budget`）或 `stop`。两个预算断点的语义是分开的：
+`retry_exhausted_interrupt` 问"要不要加钱继续修"，`plan_budget_interrupt` 问"计划改不动了，
+按现状执行还是加预算继续改"。
 
 `max_local_retries` 的口径是"**容忍几次连续执行层失败**"，不是"第几次失败就升级"。
 取 3 表示前两轮继续在实现层修（正常的两步修复不该被升级打断），第三轮仍失败才抬到

@@ -30,6 +30,8 @@ const STAGE_LABELS = {
   gpt_refine: 'GPT 优化',
   deepseek_fix: 'DeepSeek 修复',
   human_escalation: '人工介入（归因挂起）',
+  retry_exhausted_interrupt: '人工介入（修复预算耗尽）',
+  plan_budget_interrupt: '人工介入（规划预算耗尽）',
 }
 
 /**
@@ -83,7 +85,15 @@ function describePending(payload) {
   const label = STAGE_LABELS[stage] ?? stage ?? '未知阶段'
   const lines = [`流程停在「${label}」，需要人工决策。`]
 
-  if (stage === 'human_approval') {
+  if (stage === 'human_approval' && payload?.requested_action) {
+    // 规划预算耗尽断点：后端复用 human_approval 的 stage 标签，但语义是
+    // "计划改不动了，按现状执行还是追加规划预算"。载荷里独有 requested_action，
+    // 用它区分，避免这里误显示成普通审批的「推荐动作：approve」。
+    lines.push(`规划预算已用满（${payload.plan_iterations ?? '?'} 次），本轮的审批动作是 ${payload.requested_action}。`)
+    const plan = payload.plan ?? {}
+    if (plan.version) lines.push(`当前计划 v${plan.version}：${plan.goal ?? ''}`)
+    lines.push('可选动作：execute（按当前计划执行）、replan（追加一轮规划预算继续改）、stop（终止交付）。')
+  } else if (stage === 'human_approval') {
     const plan = payload.plan ?? {}
     const review = payload.review ?? {}
     lines.push(`计划 v${plan.version ?? '?'}：${plan.goal ?? ''}`)
@@ -291,16 +301,16 @@ export function apply(ctx, config) {
   ctx.tools.register({
     name: 'langgraph_collab_approve',
     description:
-      'Resume a collaboration run that is waiting for a decision. Use approve to execute the plan as-is, revise_partial when the direction is right but steps need adjustment, replan_full when the technical path is wrong. When the run stops on stage human_escalation (the reviewer attributed the failure to the input rather than the execution), answer with replan to have the planner redo the approach, or stop to end the run. When it reports that fix attempts are exhausted, use retry_more or stop instead.',
+      'Resume a collaboration run that is waiting for a decision. Use approve to execute the plan as-is, revise_partial when the direction is right but steps need adjustment, replan_full when the technical path is wrong. When the run stops on stage human_escalation (the reviewer attributed the failure to the input rather than the execution), answer with replan to have the planner redo the approach, or stop to end the run. When it reports that fix attempts are exhausted, use retry_more or stop instead. When it reports that the planning budget is used up, use execute to run the current plan as-is, replan for one more planning round, or stop.',
     parameters: {
       type: 'object',
       properties: {
         thread_id: { type: 'string', description: 'The thread_id returned by langgraph_collab_submit.' },
         action: {
           type: 'string',
-          enum: ['approve', 'revise_partial', 'replan_full', 'retry_more', 'stop', 'replan', 'retry'],
+          enum: ['approve', 'revise_partial', 'replan_full', 'retry_more', 'stop', 'replan', 'retry', 'execute'],
           description:
-            'approve runs the plan; revise_partial keeps the direction and adjusts steps; replan_full discards the direction and replans; retry_more adds fix rounds after the limit; stop ends the run; replan (human_escalation only) redoes the plan after you supply the missing input; retry (human_escalation only) re-runs the current plan without replanning.',
+            'approve runs the plan; revise_partial keeps the direction and adjusts steps; replan_full discards the direction and replans; retry_more adds fix rounds after the limit; stop ends the run; replan (human_escalation only) redoes the plan after you supply the missing input; retry (human_escalation only) re-runs the current plan without replanning; execute (plan_budget_interrupt only) runs the current plan as-is after the planning budget is used up.',
         },
         comment: {
           type: 'string',

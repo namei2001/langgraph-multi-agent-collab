@@ -104,11 +104,15 @@ async def test_full_replan_loops_back_and_increments_version():
     assert models.deepseek.remaining == 1
 
 
-async def test_plan_budget_exhausted_force_executes():
-    """规划次数达上限后再选重构，必须放行执行（回环有出口）。
+async def test_plan_budget_exhausted_asks_human_instead_of_force_executing():
+    """规划次数达上限后再选重构，不再静默执行，而是挂到显式决策断点。
 
-    这里显式把 ``max_plan_iterations`` 钉成 3，测的是"闸门本身">
-    而不是"默认值是多少"：默认值随配置调整时这条用例不该跟着改。
+    旧行为是"没额度了就直接 execute"——人工那次 replan_full 被悄悄改写成
+    "照当前计划跑"，审批意见等于没说过。现在改为进 ``plan_budget_interrupt``，
+    由人明确选 execute（按现状执行）/ replan（追加预算）/ stop（终止）。
+
+    这里显式把 ``max_plan_iterations`` 钉成 3，测的是"闸门本身"而不是
+    "默认值是多少"：默认值随配置调整时这条用例不该跟着改。
     """
     models = FakeModels(
         gemini=[_plan(version=1), _plan(version=2), _plan(version=3)],
@@ -129,8 +133,55 @@ async def test_plan_budget_exhausted_force_executes():
 
     await graph.ainvoke(Command(resume={"action": "replan_full"}), CFG)
     await graph.ainvoke(Command(resume={"action": "replan_full"}), CFG)
-    # 第三次 plan_iterations 已是 3，路由强制 execute
-    final = await graph.ainvoke(Command(resume={"action": "replan_full"}), CFG)
+    # 第三次 plan_iterations 已是 3：不再直接执行，而是挂起等人工定夺。
+    suspended = await graph.ainvoke(Command(resume={"action": "replan_full"}), CFG)
+    assert "__interrupt__" in suspended
+    payload = suspended["__interrupt__"][0].value
+    assert payload["stage"] == "human_approval"
+    assert payload["requested_action"] == "replan_full"
+    assert payload["plan_iterations"] == 3
+    snapshot = await graph.aget_state(CFG)
+    assert snapshot.next == ("plan_budget_interrupt",)
+
+    # 人工选 execute：按当前计划放行，且不再追加规划预算。
+    final = await graph.ainvoke(Command(resume={"action": "execute"}), CFG)
+    assert "__interrupt__" not in final
+    assert final["execution"].artifact == "ART"
+
+
+async def test_plan_budget_exhausted_replan_adds_budget_and_loops():
+    """预算耗尽断点选 replan：追加一轮规划预算，回到规划层继续改。"""
+    models = FakeModels(
+        gemini=[_plan(version=1), _plan(version=2), _plan(version=3), _plan(version=4)],
+        gpt=[
+            _review("full", approved=False),
+            _review("full", approved=False),
+            _review("full", approved=False),
+            _review("none"),
+            RevisedPlan(feedback="ok", patches=[], acceptance=["x"]),
+        ],
+        deepseek=[ExecutionReport(artifact="ART", logs="L", errors="")],
+    )
+    graph = build_graph(
+        *models.as_tuple(),
+        checkpointer=InMemorySaver(),
+        cfg={"workflow": {"max_plan_iterations": 3}, "prompts": {}},
+    )
+    await graph.ainvoke({"messages": [{"role": "user", "content": "需求"}]}, CFG)
+    await graph.ainvoke(Command(resume={"action": "replan_full"}), CFG)
+    await graph.ainvoke(Command(resume={"action": "replan_full"}), CFG)
+    await graph.ainvoke(Command(resume={"action": "replan_full"}), CFG)
+
+    # 选 replan：预算 +1，重新回到 gemini_plan 并再走一次审核与审批。
+    replanned = await graph.ainvoke(Command(resume={"action": "replan"}), CFG)
+    assert "__interrupt__" in replanned
+    assert replanned["__interrupt__"][0].value["stage"] == "human_approval"
+    snapshot = await graph.aget_state(CFG)
+    assert snapshot.values["extra_plan_budget"] == 1
+    assert snapshot.values["plan_origin"] == "user_revise"
+    assert models.gemini.call_count == 4
+
+    final = await graph.ainvoke(Command(resume={"action": "approve"}), CFG)
     assert "__interrupt__" not in final
     assert final["execution"].artifact == "ART"
 

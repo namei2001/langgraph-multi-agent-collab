@@ -92,6 +92,16 @@ class CollaborationState(TypedDict, total=False):
     # 仅在"没有 LangGraph config"的直接调用场景下作为沙箱目录分桶的兜底，
     # 正常运行由 RunnableConfig 的 configurable.thread_id 提供。
     thread_id: str
+    # ---- 人工意见审计（新增）----
+    # 归因修订模式会清空 human_comment 以免陈旧的审批备注干扰下一版计划，
+    # 但人工写的约束往往跨多版都成立（实测里有 6 条收紧意见被一次清空后
+    # 再没出现过）。所以清空前先在这里留一份流水，逐行累积、只追加不覆盖。
+    human_comment_audit: str
+    # ---- 规划预算的人工追加额度（新增）----
+    # 规划预算耗尽后再让 gemini_plan 出方案，需要显式加额度：否则新方案
+    # 一出就又被闸门判"预算耗尽"，白白烧一次 API 调用。由两个中断节点
+    # 在人工明确要求"继续规划"时写入。
+    extra_plan_budget: int
 
 
 def _safe_stream_writer():
@@ -170,20 +180,26 @@ def _common_kwargs(role: str, conf: dict) -> dict:
 
 
 def _extra_body(conf: dict) -> dict:
-    """合并配置里的 ``extra_body``，并按需关闭思考模式。
+    """合并配置里的 ``extra_body``，并按需关闭思考模式 / 压缩思考量。
 
     当前默认路径是"提示词约束 + 正文解析"（见 ``structured.py``），它不依赖
-    ``tool_choice``，所以 DeepSeek 的思考模式可以正常开启。保留这个开关是给
-    需要走 ``with_structured_output`` 回退路径的场景用的：那条路径依赖
+    ``tool_choice``，所以 DeepSeek 的思考模式可以正常开启。保留 ``disable_thinking``
+    这个开关是给需要走 ``with_structured_output`` 回退路径的场景用的：那条路径依赖
     ``tool_choice``，而 DeepSeek 官方模型在 thinking 下会返回 400
     `Thinking mode does not support this tool_choice`。
 
-    只在配置显式要求（``disable_thinking: true``）时改请求体，不替别的
-    提供方隐式改默认行为。
+    ``reasoning_effort`` 是另一条路：不禁用思考，只让它少想一点。实测同一份
+    「写 CSV 解析器 + 测试」的任务，默认吃 14174 个 reasoning tokens，
+    设 ``reasoning_effort: low`` 后降到 6691，正文反而更长。max_tokens 有硬上限
+    的账号靠这个比一味加预算更实用。
+
+    所有改动都只在配置显式要求时发生，不替别的提供方隐式改默认行为。
     """
     extra = dict(conf.get("extra_body") or {})
     if conf.get("disable_thinking") and "thinking" not in extra:
         extra["thinking"] = {"type": "disabled"}
+    if conf.get("reasoning_effort") and "reasoning_effort" not in extra:
+        extra["reasoning_effort"] = str(conf["reasoning_effort"])
     return extra
 
 
@@ -613,17 +629,26 @@ def _acceptance_gate(state: CollaborationState) -> dict | None:
 
     listed = "、".join(expected)
     absent = "、".join(missing)
+    reason = (
+        f"需求要求原样落盘的验收测试 {listed} 未在本轮被 pytest 收集"
+        f"（缺 {absent}），本轮沙箱结论不能作为达标证据。"
+    )
+    actionable = (
+        f"在产物中按需求原文写入 {absent}（文件名与内容都要一致，不要改写成等价测试），"
+        f"再执行一次让 pytest 收集并运行它。"
+    )
+    # feedback 与 reason 描述的是同一件事，只是读者不同：feedback 给人看
+    # （要能一眼看懂"缺什么、下一步做什么"），reason 给下游节点看（要能
+    # 被直接引用）。早先只覆盖 reason，导致状态里 feedback 讲代码问题、
+    # reason 讲缺文件，排查时两句话互相打脸。这里由同一个来源派生，
+    # 结构上保证两者不会分叉。
+    feedback = f"{reason}\n下一步：{actionable}"
     return {
         "expected": expected,
         "missing": missing,
-        "reason": (
-            f"需求要求原样落盘的验收测试 {listed} 未在本轮被 pytest 收集"
-            f"（缺 {absent}），本轮沙箱结论不能作为达标证据。"
-        ),
-        "actionable": (
-            f"在产物中按需求原文写入 {absent}（文件名与内容都要一致，不要改写成等价测试），"
-            f"再执行一次让 pytest 收集并运行它。"
-        ),
+        "reason": reason,
+        "actionable": actionable,
+        "feedback": feedback,
     }
 
 
@@ -746,6 +771,21 @@ def make_gemini_plan_node(
         if attribution_mode:
             # 归因修订是自动回环，不是人工决策；清掉上一轮的人工动作标记，
             # 否则审批路由会把陈旧的 human_action 当成"本轮人工已放行"。
+            #
+            # 清空 human_comment 前先落一份审计流水：人工写的约束往往跨多版
+            # 都成立（实测里 6 条收紧意见被一次清空后再没出现在任何提示词里）。
+            # 这里只追加不覆盖，审计本身不参与路由，纯粹为了事后可追溯。
+            dropped = str(state.get("human_comment") or "").strip()
+            if dropped:
+                stamp = f"v{next_version - 1}（被归因修订清空前）"
+                out["human_comment_audit"] = (
+                    f"{str(state.get('human_comment_audit') or '').rstrip()}\n"
+                    f"[{stamp}] {dropped}"
+                ).strip()
+                writer({
+                    "stage": "gemini_plan",
+                    "summary": f"人工意见已转入审计流水（{len(dropped)} 字符），不再参与本轮提示词",
+                })
             out["plan_origin"] = "attribution"
             out["human_action"] = ""
             out["human_approved"] = False
@@ -862,17 +902,142 @@ def human_approval_node(state: CollaborationState) -> dict:
 
 
 def make_route_after_approval(max_plan_iterations: int = 4):
-    """审批后路由：放行执行 / 局部微调 / 方向重构；规划次数耗尽则强制放行。"""
+    """审批后路由：放行执行 / 局部微调 / 方向重构；规划预算耗尽则转人工决策。
+
+    早先这里是"预算耗尽就 return execute"——一个人工要求微调的决策被静默
+    改写成"照原样执行"，而且状态里还留着 human_action=revise_partial，事后
+    完全看不出这次执行其实是违心的。实测 thread bench-attr-20261201-01 的
+    第 4 次审批就是这么被吞掉的。
+
+    现在改成：预算耗尽时走 ``plan_exhausted`` 出口，由专门的挂起节点把
+    "要执行就明说、要改计划就加预算"这个选择摆到人面前。人工追加预算后
+    ``extra_plan_budget`` 会计入上限，功能不会被堵死，只是不再背着人做决定。
+    """
 
     def route_after_approval(state: CollaborationState) -> str:
         action = state.get("human_action", "replan_full")
         if action == "approve":
             return "execute"
-        if state.get("plan_iterations", 1) >= max_plan_iterations:
-            return "execute"
+        budget = max_plan_iterations + int(state.get("extra_plan_budget", 0) or 0)
+        if max_plan_iterations > 0 and state.get("plan_iterations", 1) >= budget:
+            return "plan_exhausted"
         return "revise_partial" if action == "revise_partial" else "replan_full"
 
     return route_after_approval
+
+
+# 规划预算耗尽后的人工决策：执行当前计划 / 追加预算继续改 / 终止。
+PLAN_BUDGET_ACTIONS = ("execute", "replan", "stop")
+
+
+def _normalize_plan_budget(raw) -> str:
+    """把恢复载荷归一为 execute / replan / stop。
+
+    未知词回退到 ``replan``：人已经点进这个断点了，说明他对当前计划不满意，
+    默认"追加一轮预算再改"比默认"照原样执行"更贴近他的意图。
+    """
+    candidate = raw
+    if isinstance(raw, dict):
+        candidate = raw.get("action") or raw.get("decision") or ""
+    text = str(candidate or "").strip().lower()
+    if text in PLAN_BUDGET_ACTIONS:
+        return text
+    for alias, action in (
+        ("approve", "execute"),
+        ("approved", "execute"),
+        ("true", "execute"),
+        ("yes", "execute"),
+        ("revise_partial", "replan"),
+        ("replan_full", "replan"),
+        ("retry_more", "replan"),
+        ("rejected", "stop"),
+        ("false", "stop"),
+        ("no", "stop"),
+    ):
+        if text == alias:
+            return action
+    return "replan"
+
+
+def make_plan_budget_interrupt_node():
+    """规划预算耗尽时的人工决策点。
+
+    与 ``retry_exhausted_interrupt``（修复预算烧光）并列：那个问"要不要加钱
+    继续修"，这个问"计划改不动了，你是要按现状执行、还是加预算继续改"。
+    两个问题语义不同，混用一次的话人会分不清自己加的是哪种预算。
+    """
+
+    def plan_budget_interrupt(state: CollaborationState) -> dict:
+        writer = _safe_stream_writer()
+        plan = state.get("plan")
+        plan_iterations = state.get("plan_iterations", 0)
+        action = state.get("human_action", "")
+        review = state.get("review")
+        writer({
+            "stage": "human_approval",
+            "summary": f"规划次数已用满（{plan_iterations} 次），人工要求（{action}）需明确放行或追加预算",
+        })
+
+        decision = interrupt({
+            "stage": "human_approval",
+            "prompt": (
+                f"规划预算已用满（{plan_iterations} 次），本次审批你选的是 {action}，"
+                "但已经没有额度再改计划。请选择：execute=按当前计划执行；"
+                "replan=追加一轮规划预算继续改；stop=终止。"
+            ),
+            "plan": plan.model_dump() if plan else None,
+            "review": review.model_dump() if review else None,
+            "plan_iterations": plan_iterations,
+            "requested_action": action,
+        })
+
+        resolved = _normalize_plan_budget(decision)
+        comment = ""
+        if isinstance(decision, dict):
+            comment = decision.get("comment") or decision.get("notes", "") or ""
+
+        if resolved == "stop":
+            writer({"stage": "human_approval", "summary": "人工选择终止（规划预算耗尽）"})
+            return {"force_stop": True}
+
+        if resolved == "execute":
+            # 明确放行：把动作改成 approve，让审批路由直接进执行，
+            # 不留改写成"看似人工批准"的痕迹。
+            writer({"stage": "human_approval", "summary": "人工明确选择按当前计划执行"})
+            return {
+                "human_action": "approve",
+                "human_approved": True,
+                "human_comment": comment or state.get("human_comment", ""),
+            }
+
+        writer({"stage": "human_approval", "summary": "人工选择追加一轮规划预算"})
+        out = {
+            "extra_plan_budget": int(state.get("extra_plan_budget", 0) or 0) + 1,
+            # 追加预算意味着"还要改计划"，按人工原来的要求继续走修订。
+            "plan_origin": "user_revise",
+        }
+        if comment:
+            out["human_comment"] = comment
+        if action == "replan_full":
+            out["plan_mode"] = "full"
+        elif action == "revise_partial":
+            out["plan_mode"] = "partial"
+        return out
+
+    return plan_budget_interrupt
+
+
+def route_after_plan_budget(state: CollaborationState) -> str:
+    """规划预算挂起后的去向：执行 / 回规划 / 终止。
+
+    ``force_stop`` 提到最前面判，与其它中断节点保持一致：终止是唯一一个
+    不该被任何后续分支覆盖的决定。
+    """
+    if state.get("force_stop"):
+        return "stop"
+    if state.get("human_action") == "approve":
+        return "execute"
+    return "replan"
 
 
 def _thread_id_of(state: CollaborationState, config: Optional[RunnableConfig]) -> str:
@@ -1040,12 +1205,11 @@ def make_gpt_refine_node(
         gate = _acceptance_gate(state)
         if gate is not None:
             revised = RevisedPlan(
-                # feedback 也要一起改：它和 reason 是给不同读者的同一件事
-                # （feedback 给人看，reason 给下游节点看）。只改 reason 会让
-                # 状态里出现"feedback 说代码有问题、reason 说缺文件"的自相矛盾。
-                # 模型的原分析仍然保留，只是被标明为已被硬校验推翻。
+                # feedback 与 reason 同源于 gate，避免"feedback 说代码有问题、
+                # reason 说缺文件"的自相矛盾。模型的原分析仍然保留，
+                # 只是被标明为已被硬校验推翻，方便排查时对照两种判断。
                 feedback=(
-                    f"{gate['reason']}\n"
+                    f"{gate['feedback']}\n"
                     f"（模型自评已被硬校验改判，仅供参考：{_clip(revised.feedback, 400)}）"
                 ),
                 patches=revised.patches
@@ -1079,13 +1243,29 @@ def make_gpt_refine_node(
         else:
             consecutive_out = consecutive
 
-        # 复核判失败时把计划来源标记为 attribution。路由函数只读、不能写状态，
-        # 所以这一步必须在节点里做：一旦后续分流到 gemini_plan，规划节点据此
-        # 走"归因修订"模式，route_after_plan 也会跳过审核与人工审批——
-        # 自动返工不该每轮都打断人工。
+        # 复核判失败时把计划来源标记为 attribution，好让下一轮 gemini_plan 走
+        # "归因修订"模式、route_after_plan 也跳过审核与人工审批——自动返工不该
+        # 每轮都打断人工。
+        #
+        # 但"人工要求修改、尚未放行"时必须豁免。``human_approval_node`` 无论选
+        # approve 还是 revise_partial 都会把来源写成 user_revise，因此单看来源
+        # 无法区分这两种意图，要配合 ``human_approved``：
+        #
+        # - 选 approve（human_approved=True）：人工已明确放行这版计划，之后执行层
+        #   返工属于"按已批准的计划自动修"，改回 attribution 让流程自走，符合原意；
+        # - 选 revise_partial / replan_full（human_approved=False）：人工刚刚要求
+        #   改计划，此时把来源改回 attribution 等于顺手拆掉他刚设的卡点，改出来的
+        #   新版本就再也不会回来问他——实测里 v3/v4 正是这样被静默绕过的。
+        #
+        # 保留最后一类 user_revise 的代价是"人工改过的方案必须再看一眼"，这正是
+        # 想要的：他没放行，就不该被自动流程替他决策。
         plan_origin_out = state.get("plan_origin") or "initial"
+        pending_human_change = plan_origin_out == "user_revise" and not state.get(
+            "human_approved"
+        )
         if attribution is not None and attribution["status"] == "FAIL":
-            plan_origin_out = "attribution"
+            if not pending_human_change:
+                plan_origin_out = "attribution"
 
         writer({
             "stage": "gpt_refine",
@@ -1325,7 +1505,21 @@ def make_route_after_refine(
 
 
 def retry_exhausted_interrupt_node(state: CollaborationState) -> dict:
-    """修复次数耗尽：二次 interrupt 把决策权交还人工（retry_more / stop）。"""
+    """修复次数耗尽：二次 interrupt 把决策权交还人工。
+
+    支持的动作分三类，语义完全不同，不能合并成"非 retry_more 就终止"：
+
+    * ``retry_more``：加修复预算，让执行层再试（原有行为）；
+    * ``revise_partial`` / ``replan_full``（及 ``replan``）：人要改的是**计划**，
+      不是让执行层再猜一遍。这类动作必须回到 ``gemini_plan``，因此顺带追加
+      一轮规划预算——规划额度多半已经用满，不追加的话新计划会被闸门直接
+      判"预算耗尽"，白烧一次 API 调用；
+    * ``stop``：终止。
+
+    早先的实现只认 ``retry_more``，其余一律 ``force_stop``：实测里人工在
+    这个断点提交 ``revise_partial``（明确要求产出下一版计划），结果被当成
+    "终止"，计划版本永远停在 5，人工那句话等于没说过。
+    """
     writer = _safe_stream_writer()
     iterations = state.get("iterations", 0)
     writer({"stage": "gpt_refine", "summary": f"修复已达上限（{iterations} 次），等待人工决策..."})
@@ -1336,7 +1530,10 @@ def retry_exhausted_interrupt_node(state: CollaborationState) -> dict:
 
     human_cmd = interrupt({
         "stage": "gpt_refine",
-        "prompt": f"仍有 {len(patches)} 个待修补丁或未消化报错且修复次数已达上限，请选择追加修复或终止",
+        "prompt": (
+            f"仍有 {len(patches)} 个待修补丁或未消化报错且修复次数已达上限。"
+            "请选择：retry_more=追加修复轮次；revise_partial/replan_full=回到规划层改计划；stop=终止"
+        ),
         "draft": state["plan"].model_dump(),
         "remaining_patches": [p.model_dump() for p in patches],
         "error": latest_error,
@@ -1345,16 +1542,63 @@ def retry_exhausted_interrupt_node(state: CollaborationState) -> dict:
         "has_runtime_error": bool(latest_error),
     })
 
-    if isinstance(human_cmd, dict) and str(human_cmd.get("action", "stop")).lower() == "retry_more":
+    raw_action = ""
+    extra = 1
+    comment = ""
+    if isinstance(human_cmd, dict):
+        raw_action = str(human_cmd.get("action") or "").strip().lower()
+        comment = str(human_cmd.get("comment") or human_cmd.get("notes") or "")
         try:
             extra = int(human_cmd.get("extra_retries", 1))
         except (TypeError, ValueError):
             extra = 1
+    elif human_cmd:
+        raw_action = str(human_cmd).strip().lower()
+
+    # 兼容审批语义里的同义词：这两种写法都表达"要改计划"。
+    if raw_action in ("revise_partial", "replan_full", "replan"):
+        # 归一成审批枚举里的两个合法值，别把 "replan" 这种别名写进 human_action。
+        normalized = "replan_full" if raw_action in ("replan_full", "replan") else "revise_partial"
+        plan_mode = "full" if normalized == "replan_full" else "partial"
+        writer({
+            "stage": "gpt_refine",
+            "summary": f"人工要求回到规划层（{normalized}），追加一轮规划预算",
+        })
+        out = {
+            # 追加规划预算，否则新计划一出又被"预算耗尽"闸门拦下。
+            "extra_plan_budget": int(state.get("extra_plan_budget", 0) or 0) + 1,
+            "plan_mode": plan_mode,
+            "plan_origin": "user_revise",
+            "human_action": normalized,
+            "human_approved": False,
+            "force_stop": False,
+        }
+        if comment:
+            out["human_comment"] = comment
+            # 人工在这里写的意见同样是跨版本有效的约束，先留一份流水。
+            out["human_comment_audit"] = (
+                f"{str(state.get('human_comment_audit') or '').rstrip()}\n"
+                f"[修复预算耗尽断点] {comment}"
+            ).strip()
+        return out
+
+    if raw_action == "retry_more":
         extra = max(1, extra)
         writer({"stage": "gpt_refine", "summary": f"人工选择追加 {extra} 轮修复"})
-        return {"extra_retries": state.get("extra_retries", 0) + extra}
+        out = {"extra_retries": state.get("extra_retries", 0) + extra}
+        if comment:
+            out["human_comment"] = comment
+        return out
 
-    writer({"stage": "gpt_refine", "summary": "人工选择终止交付"})
+    if raw_action and raw_action != "stop":
+        # 未知动作不能静默当成终止——那正是这次要修的毛病。
+        # 但仍然不执行，而是记进日志让人看见"你给的动作没被识别"。
+        writer({
+            "stage": "gpt_refine",
+            "summary": f"未识别的决策 {raw_action!r}，按终止处理（可选：retry_more / revise_partial / replan_full / stop）",
+        })
+    else:
+        writer({"stage": "gpt_refine", "summary": "人工选择终止交付"})
     return {"force_stop": True}
 
 
@@ -1377,6 +1621,12 @@ def route_after_exhausted(state: CollaborationState) -> str:
     """
     if state.get("force_stop"):
         return "stop"
+
+    # 人工在这个断点明确要求"改计划"时，必须尊重人工，不能被下面的归因分支
+    # 覆盖成"从执行重来"——那等于把人的指令翻译成"再试一次同样的方案"。
+    action = str(state.get("human_action") or "").strip().lower()
+    if action in ("revise_partial", "replan_full", "replan"):
+        return "replan"
 
     attribution = _resolve_attribution(
         state.get("revised_plan"), _get_current_errors(state)
@@ -1577,6 +1827,8 @@ def build_graph(
     )
     g.add_node("retry_exhausted_interrupt", retry_exhausted_interrupt_node)
     g.add_node("human_escalation", make_human_escalation_node(max_total_rounds))
+    # 规划预算耗尽时的人工决策点（与修复预算耗尽分开，避免两种预算混为一谈）。
+    g.add_node("plan_budget_interrupt", make_plan_budget_interrupt_node())
 
     g.add_edge(START, "gemini_plan")
 
@@ -1598,6 +1850,18 @@ def build_graph(
             "execute": "deepseek_execute",
             "revise_partial": "gemini_plan",
             "replan_full": "gemini_plan",
+            # 预算耗尽时不再静默放行，改为把选择权交还人工。
+            "plan_exhausted": "plan_budget_interrupt",
+        },
+    )
+
+    g.add_conditional_edges(
+        "plan_budget_interrupt",
+        route_after_plan_budget,
+        {
+            "execute": "deepseek_execute",
+            "replan": "gemini_plan",
+            "stop": END,
         },
     )
 
