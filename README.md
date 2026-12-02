@@ -264,7 +264,7 @@ live APIs and cost money live in `backend/` (`_live_check.py`, `_demo_fix_loop.p
 | [langgraph-collab/backend/service/README.md](langgraph-collab/backend/service/README.md) | Operators | Autostart parameters, task configuration, log locations, troubleshooting |
 | [docs/architecture-and-lessons.md](docs/architecture-and-lessons.md) | **Maintainers** | Design decisions, boundary conditions, and hard-won constraints — read this before changing routing, sandbox, or model config |
 | [docs/guides/README.md](docs/guides/README.md) | Anyone curious about the history | Six design-document revisions; read `-4` only |
-| [README.zh-CN.md](README.zh-CN.md) | 中文读者 | This page in Chinese |
+| [README.zh-CN.md](README.zh-CN.md) | Chinese readers | Simplified Chinese documentation |
 
 ---
 

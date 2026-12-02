@@ -241,12 +241,12 @@ $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_pending_labels.
 | 文档 | 面向谁 | 内容 |
 | --- | --- | --- |
 | [dslg-plugin/USAGE.md](dslg-plugin/USAGE.md) | **终端用户** | 首次配置、日常四步流程、动作话术、常见报错速查 |
-| [dslg-plugin/README.md](dslg-plugin/README.md) | 插件开发者 | 工具声明、endpoint 配置、安装与自测命令 |
+| [dslg-plugin/README.md](dslg-plugin/README.md) | 插件开发者 | 工具声明、接入地址配置、安装与自测命令 |
 | [langgraph-collab/backend/README.md](langgraph-collab/backend/README.md) | 后端开发者 | 端点、节点、配置项、结构化输出、沙箱执行、收敛语义 |
-| [langgraph-collab/backend/service/README.md](langgraph-collab/backend/service/README.md) | 运维 | 自启动参数表、任务配置、日志位置、排查表 |
+| [langgraph-collab/backend/service/README.md](langgraph-collab/backend/service/README.md) | 运维人员 | 自启动参数表、计划任务配置、日志位置、排查步骤 |
 | [docs/architecture-and-lessons.md](docs/architecture-and-lessons.md) | **维护者** | 设计决策、边界条件与实测约束——改路由、沙箱或模型配置之前先读这份 |
 | [docs/guides/README.md](docs/guides/README.md) | 想追设计过程的人 | 六份设计文档的版本关系；**只读 `-4`** |
-| [README.md](README.md) | English readers | This page in English |
+| [README.md](README.md) | 英文读者 | 切换到英文版项目主页（English README） |
 
 ---
 
