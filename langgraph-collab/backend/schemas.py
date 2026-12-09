@@ -59,6 +59,21 @@ class Review(BaseModel):
     issues: list[Issue] = Field(description="问题列表")
     summary: str = Field(description="审核结论一句话")
 
+    @property
+    def blockers(self) -> list[Issue]:
+        """所有 ``severity == "blocker"`` 的问题。
+
+        只读派生，不参与序列化，也不改变任何既有字段的口径：它存在的目的是
+        让"哪些问题是真的阻塞"有一个**单一事实源**，供图内裁决（``route_after_review``）
+        与审计输出共用，避免每个消费方各自写一遍 ``i.severity == "blocker"``。
+        """
+        return [issue for issue in self.issues if issue.severity == "blocker"]
+
+    @property
+    def has_blocker(self) -> bool:
+        """是否存在阻塞级问题。"""
+        return bool(self.blockers)
+
 
 class ExecutionReport(BaseModel):
     artifact: str = Field(description="执行结果/产物")

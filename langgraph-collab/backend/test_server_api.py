@@ -229,7 +229,59 @@ async def test_state_endpoint_reports_pending_node(client):
     body = r.json()
     assert body["next"] == ["human_approval"]
     assert body["pending_approval"] is True
+    assert body["approval_stage"] == "awaiting_human"
     assert body["values"]["plan"]["version"] == 1
+
+
+async def test_state_pending_approval_follows_checkpoint_not_memory(client):
+    """PENDING 字典被清空后（模拟后端重启），pending_approval 仍须为 True。
+
+    旧实现取 `thread_id in PENDING`：只要进程换过一次、或那一轮走的是 SSE，
+    字典里就没有条目，于是 next 非空却报 pending_approval=False，同一个响应
+    自相矛盾。现在该字段由 checkpointer 的 next 派生，是唯一权威来源。
+    """
+    c, _ = client
+    await c.post("/submit", json={"thread_id": "state-restart", "message": "需求"})
+    server.PENDING.clear()
+
+    body = (await c.get("/state/state-restart")).json()
+    assert body["next"] == ["human_approval"]
+    assert body["pending_approval"] is True
+
+
+def test_approval_stage_distinguishes_worker_node_from_human_node():
+    """pending_approval 只在真的等人工时才为真。
+
+    实测 i2v-003 停在 `deepseek_execute`（人工已 approve、正在执行），旧实现
+    因为 next 非空就报 pending_approval=True，读起来像"还在等我点审批"。
+    同一份快照里 human_approved=True 已经写明人工放行过了，两个字段互相
+    矛盾。这里用纯函数锁住新语义。
+    """
+    # 停在执行节点：不是待审批
+    assert server._approval_stage_of(
+        {"human_action": "approve", "human_approved": True}, ["deepseek_execute"]
+    ) == "approved"
+    # 停在人工节点：确实是待审批
+    assert server._approval_stage_of({}, ["human_approval"]) == "awaiting_human"
+    # 图内自动收敛中：既不算等人的，也不该被当成已放行
+    assert server._approval_stage_of({"approval_state": "auto_converging"}, ["gemini_plan"]) == (
+        "auto_converging"
+    )
+    # 没有足够信息
+    assert server._approval_stage_of({}, []) == "unknown"
+
+
+async def test_state_endpoint_reports_approval_stage_after_issue(client):
+    """停在 human_approval 时 approval_stage 与 next 必须一致，不靠内存字典。"""
+    c, _ = client
+    first = await c.post("/submit", json={"thread_id": "stage-1", "message": "需求"})
+    assert first.json()["status"] == "pending_approval"
+
+    body = (await c.get("/state/stage-1")).json()
+    assert body["approval_stage"] == "awaiting_human"
+    assert body["next"] == ["human_approval"]
+    # 图上确实停着，不是"已结束但字段忘了清"
+    assert body["pending_approval"] is True
 
 
 async def test_state_endpoint_unknown_thread_is_empty(client):
@@ -240,6 +292,7 @@ async def test_state_endpoint_unknown_thread_is_empty(client):
     assert body["next"] == []
     assert body["values"] == {}
     assert body["pending_approval"] is False
+    assert body["approval_stage"] == "unknown"
 
 
 async def test_approve_unknown_thread_returns_404(client):

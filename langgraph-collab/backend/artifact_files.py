@@ -12,17 +12,31 @@
 
 所有文件名都经过白名单字符校验与路径穿越拦截，绝不把模型给的字符串
 直接 ``open(os.path.join(...))``。
+
+落盘模式（``layout``）决定了"声明路径里的目录层级"怎么处理，两种语义都由本模块
+的 :func:`plan_files` 决定，落盘阶段只照着键名写文件：
+
+* ``flat``：只保留最后一段（``pkg/mod.py`` → ``mod.py``），所有文件平铺在同一
+  工作目录里。这是历史口径；
+* ``package_tree``：保留声明的相对路径（``pkg/mod.py`` → ``pkg/mod.py``），逐段
+  校验后按目录落盘，并给每个含 Python 文件的目录补齐 ``__init__.py``。
 """
 
 from __future__ import annotations
 
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterable
 
-# ```python\n...\n``` ：语言标记可为空，也允许 py / python3 等写法
-_FENCE_RE = re.compile(r"```([A-Za-z0-9_+.-]*)[ \t]*\r?\n(.*?)\r?\n?[ \t]*```", re.S)
+# ```python\n...\n``` ：语言标记可为空，也允许 py / python3 等写法。
+# 收尾围栏必须与开启围栏同字符（``` 或 ~~~），否则一个正文里出现 ``` 的
+# ~~~ 块会被提前截断。
+_FENCE_RE = re.compile(
+    r"(?P<fence>```|~~~)(?P<lang>[A-Za-z0-9_+.-]*)[ \t]*\r?\n"
+    r"(?P<body>.*?)\r?\n?[ \t]*(?P=fence)",
+    re.S,
+)
 
 # 单独一行的文件名标签：``safe_divide.py:`` / ``tests/test_x.py：``（允许中文冒号）；
 # 也允许前面带一句说明（``已创建 safe_divide.py:``），前缀由 `_label_name` 过滤。
@@ -144,6 +158,10 @@ _LANGUAGE_SUFFIX = {
     "txt": ".txt",
 }
 
+PYTHON_LANGS = frozenset({"python", "python3", "py"})
+# 向后兼容的私有别名（模块内部旧引用）
+_PYTHON_LANGS = PYTHON_LANGS
+
 # 只有 Python 产物能被 pytest 直接执行；其他语言落盘但不参与执行
 PYTHON_SUFFIXES = (".py",)
 
@@ -172,11 +190,16 @@ def extract_blocks(text: str) -> list[tuple[str, str]]:
        ``# path:``，只按裸源码处理会把两个文件粘成一个，pytest 必然报错；
        具体认哪几种写法见 ``_split_by_filename_labels``；
     3. **裸源码**——整段作为一个 Python 文件。
+
+    块内路径的优先级：**围栏内显式 ``# path:`` > 紧邻标签行继承 > 默认命名**。
+    第 1 步以前只取围栏本体，围栏外那行 ``configs/pipeline_config.json:`` 被整行
+    丢掉，数据文件于是退化成 ``module_1.json``——内容对、名字对不上。现在由
+    :func:`_fence_blocks` 把那行继承进块首。
     """
     if not text or not text.strip():
         raise ArtifactError("产物为空，无法还原为文件")
 
-    blocks = [(lang.lower(), code) for lang, code in _FENCE_RE.findall(text)]
+    blocks = _fence_blocks(text)
     if blocks:
         return blocks
 
@@ -184,6 +207,36 @@ def extract_blocks(text: str) -> list[tuple[str, str]]:
     if labelled:
         return labelled
     return [("python", text)]
+
+
+def _fence_blocks(text: str) -> list[tuple[str, str]]:
+    """按 ``_FENCE_RE`` 切围栏块，并把紧邻标签行继承成块内路径声明。
+
+    继承下来的路径以 ``# path: <name>`` 放在块首，和
+    :func:`_split_by_filename_labels` 的做法一致——下游 ``_hint_name`` 只认这种
+    块内声明，两条入口因此共用同一套取名逻辑。
+
+    用 ``finditer`` 而不是 ``findall`` 是为了拿到 ``match.start()``：只有知道围栏
+    开启行在原文里的位置，才能回看它前面那一行。``findall`` 在命名组下返回的是
+    按组名排序的 tuple，既拿不到位置，元素个数也和原来的 2 元组不同。
+
+    单次消费是天然的：回看窗口只取围栏前最后一个非空行，下一个围栏的前缀重新
+    计算，前一个标签不会漏到后面的围栏里；中间夹一行普通文本时
+    :func:`_label_before` 认不出标签，自然不继承。
+
+    围栏内**已有** ``# path:`` 时不做继承——显式声明优先，覆盖标签行。
+    越界标签由 :func:`_label_before` 里的 ``safe_relative_path`` 抛错，不静默落盘。
+    """
+    blocks: list[tuple[str, str]] = []
+    for match in _FENCE_RE.finditer(text):
+        lang = match.group("lang").lower()
+        body = match.group("body")
+        if not _hint_name(body):
+            label = _label_before(text[: match.start()])
+            if label:
+                body = f"# path: {label}\n{body}"
+        blocks.append((lang, body))
+    return blocks
 
 
 def _split_by_filename_labels(text: str) -> list[tuple[str, str]]:
@@ -429,6 +482,98 @@ def _section_name(line: str) -> bool:
     return bool(match)
 
 
+# 标签行候选只允许这些字符：路径、文件名与目录分隔符。
+# 用"只认 ASCII 路径字符"这一条就能把 ``注意以下事项：`` 这类自然语言挡在外面，
+# 比事后过滤"像不像句子"可靠——中文句子几乎不可能整行都是这些字符。
+_PATHISH_RE = re.compile(r"^[A-Za-z0-9_.\-/\\]+$")
+
+# 盘符开头的绝对路径（``C:/x.py``）含冒号，过不了上面那条字符白名单。
+# 单独认一下：让这种标签**被认成路径**再交给 ``safe_relative_path`` 报错，
+# 而不是因为"看起来不像路径"被静默跳过——跳过等于把越界声明当成没有声明。
+_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+# 不带目录的单文件名，必须落在这个白名单扩展名里才算标签；
+# 否则 ``LeaseState.RESERVED:`` 这种枚举成员（后缀是个大写词）也会被认进来。
+_LABEL_EXTENSIONS = frozenset(
+    {
+        ".py", ".pyw", ".pyi",
+        ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env",
+        ".txt", ".md", ".rst", ".sh", ".bash", ".zsh", ".ps1", ".bat",
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svelte",
+        ".sql", ".rs", ".go", ".java", ".kt", ".c", ".h", ".cc", ".hpp", ".cpp",
+        ".cs", ".rb", ".php", ".swift", ".scala", ".lua", ".r",
+        ".html", ".css", ".scss", ".xml", ".csv", ".tsv", ".lock", ".gitignore",
+    }
+)
+
+
+def _path_label(line: str) -> str:
+    """把"独立标签行"读成声明路径；读不出干净路径就返回空串。
+
+    ``configs/pipeline_config.json:`` / ``src/pkg/helper.py：`` /
+    ``\\`src/pkg/helper.py\\`:`` 都是要认的写法：剥掉首尾空白与可选包裹符
+    （反引号、引号）后，行尾必须是**单个**半角 ``:`` 或全角 ``：``。
+
+    三道收敛条件，都是为了不把说明性冒号句当成路径：
+
+    * 左侧再出现冒号就丢弃——``说明：如下：`` 只看行尾也满足"以冒号结尾"；
+    * 左侧必须是纯 ASCII 路径字符——``注意以下事项：`` 一句话就被挡掉；
+    * 不带目录时后缀必须在 :data:`_LABEL_EXTENSIONS` 里。
+
+    这里**不做**路径安全判决，只判"像不像路径"：合法的穿越/绝对路径要交给
+    :func:`safe_relative_path` 抛错，而不是在这里被悄悄当成"不是标签"跳过——
+    跳过等于把模型的越界声明静默改写成合法文件名落盘。
+    """
+    text = (line or "").strip()
+    # 包裹符可能在冒号外面（``\\`a.py\\`:``）也可能在冒号里面（``"a.py":``），两头都剥
+    while text and text[0] in "`\"'":
+        text = text[1:].strip()
+    if not text or text[-1] not in ":：":
+        return ""
+    stem = text[:-1].strip()
+    while stem and stem[-1] in "`\"'":
+        stem = stem[:-1].strip()
+    if not stem:
+        return ""
+    if _DRIVE_PATH_RE.match(stem):
+        # 盘符路径原样返回，交给 ``safe_relative_path`` 报"禁止绝对路径"
+        return stem
+    if ":" in stem or "：" in stem:
+        return ""
+    if not _PATHISH_RE.match(stem):
+        return ""
+    if "/" not in stem and "\\" not in stem:
+        # 无目录时必须有"像配置/代码"的后缀。``.env`` / ``.gitignore`` 这类点开头
+        # 的文件 ``Path.suffix`` 取不到（返回空串），所以再按整名比一次。
+        if Path(stem).suffix.lower() not in _LABEL_EXTENSIONS and stem.lower() not in _LABEL_EXTENSIONS:
+            return ""
+    return stem
+
+
+def _label_before(prefix: str) -> str:
+    """取围栏**前面紧邻**的标签行路径；没有就返回空串。
+
+    ``prefix`` 是围栏开启行之前的全部文本。只回看最后一个非空行，且中间最多
+    允许 1 个纯空行——这是"紧邻"的定义。两条空行以上说明标签行已经属于上一段
+    叙述，不再是这个围栏的标题，宁可漏认也不跨段继承。
+
+    认出来的路径立刻过 :func:`safe_relative_path`：越界就抛 ``ArtifactError``，
+    不静默落成合法文件。
+    """
+    lines = prefix.splitlines()
+    index = len(lines) - 1
+    blanks = 0
+    while index >= 0 and not lines[index].strip():
+        blanks += 1
+        index -= 1
+    if index < 0 or blanks > 1:
+        return ""
+    name = _path_label(lines[index])
+    if not name:
+        return ""
+    return safe_relative_path(name)
+
+
 def _hint_name(code: str) -> str:
     match = _PATH_HINT_RE.search(code)
     return match.group(1).strip() if match else ""
@@ -461,6 +606,45 @@ def safe_filename(name: str) -> str:
     return candidate
 
 
+def safe_relative_path(name: str) -> str:
+    """校验并归一"相对路径"，保留目录层级（``package_tree`` 模式专用）。
+
+    与 :func:`safe_filename` 的区别只在**是否丢掉目录**：这里逐段校验后原样
+    拼回 ``a/b/c.py``，让落盘阶段能按声明层级建目录。安全性要求不降级：
+
+    * 任何一段是 ``..``／空段／``.`` 之外的异常写法都拒绝；
+    * 绝对路径（以 ``/`` 开头，或 Windows 的 ``C:``／``\\\\server`` 形式）拒绝，
+      否则拼到工作目录上会整段脱离沙箱；
+    * 每段仍然过 ``_SAFE_NAME_RE`` 白名单。
+
+    只做"校验 + 归一"，不创建任何目录——建目录是落盘阶段的职责。
+    """
+    candidate = (name or "").strip()
+    while candidate and candidate[0] in "\"'`":
+        candidate = candidate[1:].lstrip()
+    while candidate and candidate[-1] in "\"'`":
+        candidate = candidate[:-1].rstrip()
+    if not candidate:
+        raise ArtifactError("文件名为空")
+
+    normalized = candidate.replace("\\", "/")
+    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        raise ArtifactError(f"禁止绝对路径落盘：{name!r}")
+
+    parts = [part for part in normalized.split("/") if part not in ("", ".")]
+    if not parts:
+        raise ArtifactError(f"非法文件名（疑似路径穿越）：{name!r}")
+    if any(part == ".." for part in parts):
+        raise ArtifactError(f"非法文件名（疑似路径穿越）：{name!r}")
+
+    for part in parts:
+        if part in (".", "..") or ".." in part:
+            raise ArtifactError(f"非法文件名（疑似路径穿越）：{name!r}")
+        if not _SAFE_NAME_RE.match(part):
+            raise ArtifactError(f"文件名含非法字符：{name!r}")
+    return "/".join(parts)
+
+
 def _is_test_code(code: str) -> bool:
     return "def test_" in code or "import pytest" in code or "from pytest" in code
 
@@ -475,14 +659,88 @@ def _imported_modules(code: str) -> list[str]:
     return seen
 
 
-def plan_files(text: str, *, allow_non_python: bool = False) -> dict[str, str]:
-    """把产物规划成 ``{文件名: 源码}``。
+LAYOUT_FLAT = "flat"
+LAYOUT_PACKAGE_TREE = "package_tree"
+LAYOUTS = (LAYOUT_FLAT, LAYOUT_PACKAGE_TREE)
+
+
+def normalize_layout(layout: str | None) -> str:
+    """把配置里的落盘模式归一成 ``flat``／``package_tree``。
+
+    认不出来的值不是"静默退回 flat"——那会让配置写错的人以为包层级生效了，
+    实际仍在压平，最终在 pytest 收集阶段才炸。这里直接报错。
+    """
+    text = (layout or "").strip().lower()
+    if not text:
+        return LAYOUT_FLAT
+    if text not in LAYOUTS:
+        raise ArtifactError(f"未知的落盘模式：{layout!r}（可选 {', '.join(LAYOUTS)}）")
+    return text
+
+
+def _strip_path_decl(code: str, hint: str) -> str:
+    """把块内那行路径声明从**非 Python** 代码里删掉。
+
+    ``# path: x.json`` 对 Python 是无害注释（保留原样，行号也不动）；但对 JSON
+    就是非法字符——沙箱把这个块原样写成 ``configs/pipeline_config.json`` 后，
+    下游 ``json.loads`` 立刻 ``Expecting value``。实测在 A 侧
+    ``i2v-orchestrator`` 的隔离联调里就是这样：文件落对了，内容却不再是合法 JSON。
+
+    只删"认出来的那一行"，其余内容一字不动。
+    """
+    if not hint:
+        return code
+    lines = code.splitlines(keepends=True)
+    pattern = re.compile(
+        r"^[ \t]*(?:#|//|--|;)[ \t]*(?:path|file|filename|name)[ \t]*[:=][ \t]*(\S+)[ \t]*$",
+        re.I,
+    )
+    kept = []
+    removed = False
+    for line in lines:
+        match = pattern.match(line.rstrip("\r\n"))
+        if match and not removed and match.group(1).strip().strip("\"'`") == hint.strip().strip("\"'`"):
+            removed = True
+            continue
+        kept.append(line)
+    return "".join(kept) if removed else code
+
+
+def plan_files(
+    text: str,
+    *,
+    allow_non_python: bool = False,
+    layout: str = LAYOUT_FLAT,
+) -> dict[str, str]:
+    """把产物规划成 ``{相对路径: 源码}``。
 
     ``allow_non_python=False``（默认）时，非 Python 块会被跳过：pytest 跑不了
     它们，混进去只会让"文件写进去了但测试没跑"看起来像成功。
+
+    ``layout`` 决定声明路径里的目录层级怎么处理（这是**语义契约**，两种模式
+    对同一个产物会给出不同的键名集合）：
+
+    * ``flat``：只留最后一段，全部平铺到一个工作目录——历史口径；
+    * ``package_tree``：保留层级，按声明路径逐级落盘；含 Python 文件的目录
+      自动补 ``__init__.py``（pytest 默认的 prepend 导入模式下，两个不同目录下
+      的同名测试文件会 ``import file mismatch`` 直接中断收集，补齐包层级是让
+      "同名文件互不覆盖"真正成立的必要条件）。
     """
+    mode = normalize_layout(layout)
+    validator = safe_relative_path if mode == LAYOUT_PACKAGE_TREE else safe_filename
+
     blocks = extract_blocks(text)
-    if not allow_non_python:
+    if allow_non_python:
+        # 只放行**认得出来**的非 Python 语言。``_LANGUAGE_SUFFIX`` 里没有的语言
+        # 会走 ``get(lang, ".py")`` 兜底成 ``.py``——把一段 Rust/JSX 写进
+        # ``module_1.py``，pytest 收集阶段会立刻 SyntaxError，错误指向的还是
+        # 一个模型从没写过的文件名。这种情况按"不可执行语言"跳过，不猜后缀。
+        blocks = [
+            (lang, code)
+            for lang, code in blocks
+            if lang == "" or lang in _PYTHON_LANGS or lang in _LANGUAGE_SUFFIX or _is_test_code(code)
+        ]
+    else:
         blocks = [
             (lang, code)
             for lang, code in blocks
@@ -503,11 +761,16 @@ def plan_files(text: str, *, allow_non_python: bool = False) -> dict[str, str]:
     files: dict[str, str] = {}
 
     def _claim(name: str, code: str, order: int) -> None:
-        """占一个文件名；已被占则加 ``_dupN`` 后缀，绝不静默覆盖。"""
+        """占一个相对路径；已被占则加 ``_dupN`` 后缀，绝不静默覆盖。"""
         if name in files:
-            stem, dot, suffix = name.rpartition(".")
-            base = f"{stem}_dup{order + 1}" if dot else f"{name}_dup{order + 1}"
-            name = f"{base}.{suffix}" if dot else base
+            parent, _, base = name.rpartition("/")
+            stem, dot, suffix = base.rpartition(".")
+            renamed = f"{stem}_dup{order + 1}" if dot else f"{base}_dup{order + 1}"
+            renamed = f"{renamed}.{suffix}" if dot else renamed
+            name = f"{parent}/{renamed}" if parent else renamed
+        if not name.endswith(PYTHON_SUFFIXES):
+            # 非 Python 文件里的 ``# path:`` 不是注释而是语法垃圾，落盘前摘掉
+            code = _strip_path_decl(code, hint_name(code))
         files[name] = code
 
     # 1) 源码块：显式名优先，其次用测试块 import 到的模块名
@@ -521,41 +784,103 @@ def plan_files(text: str, *, allow_non_python: bool = False) -> dict[str, str]:
     for order, (_index, lang, code, hint) in enumerate(source_blocks):
         suffix = _LANGUAGE_SUFFIX.get(lang, ".py")
         if hint:
-            name = safe_filename(hint)
+            name = validator(hint)
         elif len(source_blocks) == 1 and imported:
-            name = safe_filename(f"{imported[0]}{suffix}")
+            name = validator(f"{imported[0]}{suffix}")
         elif len(source_blocks) == 1 and suffix == ".py":
             name = "solution.py"
         else:
-            name = safe_filename(f"module_{order + 1}{suffix}")
+            name = validator(f"module_{order + 1}{suffix}")
         source_names.append(name)
         _claim(name, code, order)
 
     # 2) 测试块：显式名优先，否则 test_<被测模块>.py；被测模块推不出来时
     #    退回 test_<源码文件名>.py——原名 ``test_solution.py`` 会和源码的
     #    ``solution.py`` 不相干，看着像"跑的是另一个模块"。
+    #
+    #    自动命名只在源码名**没有目录层级**时沿用整名；带层级时取最后一段，
+    #    因为 ``test_pkg/mod.py`` 不是合法模块名。
     for order, (_index, lang, code, hint) in enumerate(test_blocks):
         if hint:
-            name = safe_filename(hint)
+            name = validator(hint)
         elif imported and order < len(imported):
-            name = safe_filename(f"test_{imported[order]}.py")
+            name = validator(f"test_{imported[order]}.py")
         elif imported:
-            name = safe_filename(f"test_{imported[0]}_{order + 1}.py")
+            name = validator(f"test_{imported[0]}_{order + 1}.py")
         elif source_names:
-            stem = Path(source_names[0]).stem
+            stem = PurePosixPath(source_names[0]).stem
             suffix = "" if order == 0 else f"_{order + 1}"
-            name = safe_filename(f"test_{stem}{suffix}.py")
+            name = validator(f"test_{stem}{suffix}.py")
         else:
-            name = safe_filename(f"test_solution{'' if order == 0 else f'_{order + 1}'}.py")
+            name = validator(f"test_solution{'' if order == 0 else f'_{order + 1}'}.py")
         _claim(name, code, order)
 
     if not files:
         raise ArtifactError("产物里没有任何可落盘的文件")
+
+    if mode == LAYOUT_PACKAGE_TREE:
+        _add_package_inits(files)
     return files
+
+
+def _add_package_inits(files: dict[str, str]) -> None:
+    """给每个"直接含 ``.py`` 文件"的目录补 ``__init__.py``（只补不覆盖）。
+
+    只补"直接含 .py"的那一层，不补它的祖先：``a/b/mod.py`` 需要 ``a/b/__init__.py``，
+    但 ``a/`` 若不含 .py 就不需要——pytest 的 prepend 模式只要求 `basename` 相同的
+    测试文件处在各自的包里，多余的中间层 ``__init__.py`` 反而会把
+    ``a`` 整体变成包、改变已经跑通的导入路径。
+    """
+    package_dirs: set[str] = set()
+    for name in files:
+        # 只看 .py：``configs/pipeline_config.json`` 这类数据目录补了 ``__init__.py``
+        # 只会把纯数据目录变成包，导入路径凭空多一层，与 docstring 的契约也不符。
+        if not name.endswith(PYTHON_SUFFIXES):
+            continue
+        parent = PurePosixPath(name).parent
+        if str(parent) in ("", "."):
+            continue
+        package_dirs.add(str(parent))
+
+    for directory in sorted(package_dirs):
+        init = f"{directory}/__init__.py"
+        # 模型自己写了 __init__.py 就以它为准，补一个空的会盖掉真实导出
+        if init not in files:
+            files[init] = ""
 
 
 def iter_python_files(files: Iterable[str]) -> list[str]:
     return [name for name in files if name.endswith(PYTHON_SUFFIXES)]
+
+
+# ---------------------------------------------------------------- 对外别名
+#
+# ``preflight`` 模块要在落盘前做结构分析，需要这几个原有的私有工具。这里给它们
+# 正式的名字而不是让调用方去 import 下划线开头的函数：下划线命名表达的是
+# "模块内部实现"，而预检确实要复用同一套解析口径——两边各写一份，解析规则
+# 迟早分叉，预检就会放过落盘阶段真正会发生的事。
+
+
+def hint_name(code: str) -> str:
+    """取代码块里声明的文件名（``# path: pkg/mod.py`` 这类），读不到返回空串。"""
+    return _hint_name(code)
+
+
+def imported_modules(code: str) -> list[str]:
+    """取代码块 import 到的第三方/本地模块名（标准库与测试框架已排除）。"""
+    return _imported_modules(code)
+
+
+def is_test_code(code: str) -> bool:
+    """粗判一段代码是不是 pytest 测试代码。"""
+    return _is_test_code(code)
+
+
+def has_directory_part(name: str) -> bool:
+    """判断一个声明名是否带目录层级（``pkg/mod.py``）。"""
+    text = (name or "").strip().strip("\"'`")
+    parts = [part for part in text.replace("\\", "/").split("/") if part not in ("", ".")]
+    return len(parts) > 1
 
 
 # 行首的 Python 结构关键字。裸文本散文几乎不会出现在第 0 列写 ``def `` 的情况，
@@ -583,11 +908,16 @@ def has_test_files(files: Iterable[str]) -> bool:
 
 __all__ = [
     "ArtifactError",
+    "LAYOUT_FLAT",
+    "LAYOUT_PACKAGE_TREE",
+    "LAYOUTS",
     "NoCodeArtifact",
     "extract_blocks",
     "has_test_files",
     "iter_python_files",
     "looks_like_python",
+    "normalize_layout",
     "plan_files",
     "safe_filename",
+    "safe_relative_path",
 ]

@@ -18,7 +18,41 @@
 const ENDPOINTS = {
   submit: '/submit',
   approve: '/approve',
+  stop: '/stop',
+  state: '/state',
   models: '/config/models',
+}
+
+/**
+ * Bounded re-read of `/state` after a `revise_partial` decision.
+ *
+ * Why bounded: the approve request itself already blocks on the graph, so a
+ * re-read is only needed to learn what the backend actually did when the
+ * request came back ambiguous (a client-side `fetch failed` while the server
+ * kept running, a gateway 502, or a slow planner). Unbounded polling would
+ * turn one slow re-plan into a long block, which is exactly the failure mode
+ * these three constants exist to prevent.
+ *
+ * `maxAttempts: 3` means at most three GETs, never more, whatever happens.
+ * The first attempt is immediate; later ones wait `intervalMs`.
+ */
+const BOUNDED_POLL = { maxAttempts: 3, intervalMs: 800 }
+
+/** Resolve after `ms`, rejecting early if the caller aborts. */
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(resolve, ms)
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer)
+          reject(new Error('aborted'))
+        },
+        { once: true },
+      )
+    }
+  })
 }
 
 /** Human-readable stage names; unknown stages fall back to the raw id. */
@@ -65,7 +99,7 @@ const RESULT_SCHEMA = {
     status: {
       type: 'string',
       description:
-        'done, pending_approval, models, updated, or error. `models` is a configuration snapshot, `updated` is a finished model switch.',
+        'done, stopped, pending_approval, models, updated, or error. `models` is a configuration snapshot, `updated` is a finished model switch, `stopped` is a run terminated by a stop decision (no delivery).',
     },
     summary: { type: 'string', description: 'One-paragraph human-readable outcome.' },
     data: { type: 'object', description: 'Verbatim JSON body returned by the backend.' },
@@ -281,22 +315,202 @@ async function requestJson(method, url, body, signal, fallbackStatus = 'done') {
   return { ok: true, status: typeof data.status === 'string' ? data.status : fallbackStatus, data }
 }
 
+/** Compose a readable summary of one stop result. */
+function describeStop(body) {
+  const lines = []
+  if (body?.already_stopped) {
+    lines.push(`线程 ${body.thread_id} 此前已终止，本次为幂等重入。`)
+  } else {
+    lines.push(`已终止线程 ${body?.thread_id ?? '?'}。`)
+  }
+  const released = Array.isArray(body?.released_from) ? body.released_from : []
+  if (released.length) lines.push(`释放的断点：${released.join('、')}`)
+  const next = Array.isArray(body?.next) ? body.next : []
+  lines.push(
+    next.length
+      ? `注意：线程仍有待执行节点（${next.join('、')}），force_stop 会在下一个节点边界收尾。`
+      : '线程已无待执行节点（停止已完全落地）。',
+  )
+  lines.push('本次终止没有触发任何上游模型调用。')
+  return lines.join('\n')
+}
+
 /** POST one JSON body (kept as a thin alias so existing calls read naturally). */
 function postJson(url, body, signal) {
   return requestJson('POST', url, body, signal)
 }
 
+/** Read one thread's state snapshot. */
+function getJson(url, signal) {
+  return requestJson('GET', url, undefined, signal)
+}
+
+/** The `plan.version|plan_iterations` pair a re-read is compared against. */
+function planSignature(values) {
+  const plan = values?.plan
+  const version = plan && typeof plan.version === 'number' ? plan.version : null
+  const iterations = typeof values?.plan_iterations === 'number' ? values.plan_iterations : null
+  return `${version ?? '-'}|${iterations ?? '-'}`
+}
+
+/** One GET of `/state`, reduced to the few fields a re-read needs. */
+function readSnapshot(data) {
+  const values = data?.values && typeof data.values === 'object' ? data.values : {}
+  return {
+    next: Array.isArray(data?.next) ? data.next : [],
+    approvalStage: typeof data?.approval_stage === 'string' ? data.approval_stage : 'unknown',
+    planSignature: planSignature(values),
+    planVersion:
+      values?.plan && typeof values.plan.version === 'number' ? values.plan.version : null,
+    reviewSummary: typeof values?.review?.summary === 'string' ? values.review.summary : '',
+  }
+}
+
+/**
+ * Bounded re-read of `/state` after a `revise_partial` / `replan_full` decision.
+ *
+ * Why bounded: the `/approve` request already waits on the graph, so a re-read
+ * exists only to learn what the backend really did when that request came back
+ * ambiguous — a client-side `fetch failed` while the server kept running (the
+ * endpoint shields the graph run from the dropped connection), a gateway 502,
+ * or a transport timeout. Unbounded polling would turn one slow re-plan into a
+ * long block, which is precisely what these limits exist to prevent.
+ *
+ * Hard cap: `maxAttempts` GETs, never more. The first read is immediate; later
+ * ones wait `intervalMs`. Every exit is recorded with its reason so the caller
+ * can report "查了 N 次，因为 X 停" instead of guessing.
+ */
+async function pollStateBounded(url, threadId, signal, baseline) {
+  const reads = []
+  let snapshot = null
+  let stopReason = 'exhausted'
+
+  for (let attempt = 1; attempt <= BOUNDED_POLL.maxAttempts; attempt += 1) {
+    if (attempt > 1) {
+      await sleep(BOUNDED_POLL.intervalMs, signal)
+    }
+    const result = await getJson(`${url}/${encodeURIComponent(threadId)}`, signal)
+    if (!result.ok) {
+      // 读状态本身失败：不重试，如实报"无法核实"，绝不在读不通时继续加码。
+      reads.push({ attempt, error: result.summary, stopReason: 'state_read_failed' })
+      stopReason = 'state_read_failed'
+      break
+    }
+    snapshot = readSnapshot(result.data)
+    reads.push({ attempt, ...snapshot })
+
+    if (snapshot.approvalStage === 'awaiting_human') {
+      stopReason = 'awaiting_human'
+      break
+    }
+    if (baseline && snapshot.planSignature !== baseline) {
+      stopReason = 'new_plan'
+      break
+    }
+    if (snapshot.approvalStage !== 'awaiting_human' && !snapshot.next.includes('gemini_plan')) {
+      // 既没停在人工断点、也不在 gemini_plan：说明它已经离开规划阶段（走到执行、
+      // 收尾或自动收敛），再读也读不出新结论。
+      stopReason = 'left_gemini_plan'
+      break
+    }
+  }
+
+  return { attempts: reads.length, reads, snapshot, stopReason }
+}
+
+/** Render the bounded re-read outcome, including the exact read count. */
+function describeRecheck(poll, approveFailure) {
+  const lines = []
+  const cap = BOUNDED_POLL.maxAttempts
+  if (approveFailure) {
+    lines.push(`审批请求未拿到确定结果：${approveFailure}`)
+    lines.push(`随后只读核查 /state ${poll.attempts} 次（上限 ${cap} 次），未做任何重试提交。`)
+  } else {
+    lines.push(`只读核查 /state ${poll.attempts} 次（上限 ${cap} 次）。`)
+  }
+
+  const reasons = {
+    awaiting_human: '已到达人工审批断点',
+    new_plan: '已产出新的计划版本',
+    left_gemini_plan: '已离开 gemini_plan 阶段',
+    exhausted: `已查满 ${cap} 次仍停在 gemini_plan`,
+    state_read_failed: '读取状态失败，无法核实',
+  }
+  lines.push(`停止原因：${reasons[poll.stopReason] ?? poll.stopReason}`)
+
+  const snapshot = poll.snapshot
+  if (snapshot) {
+    const where = snapshot.next.length ? snapshot.next.join('、') : '无待执行节点'
+    lines.push(`当前待执行节点：${where}`)
+    lines.push(`当前阶段：${snapshot.approvalStage}`)
+    if (snapshot.planVersion !== null) lines.push(`当前计划版本：v${snapshot.planVersion}`)
+    if (snapshot.reviewSummary) lines.push(`最新评审结论：${snapshot.reviewSummary}`)
+  } else {
+    lines.push('未读到可用状态快照，请直接用 /state 复查该线程。')
+  }
+  const trail = poll.reads
+    .map((read) =>
+      read.error
+        ? `#${read.attempt} 读取失败`
+        : `#${read.attempt} ${read.approvalStage}/${read.planSignature}`,
+    )
+    .join(' → ')
+  if (trail) lines.push(`核查轨迹：${trail}`)
+  return lines.join('\n')
+}
+
+/** Describe a terminal run that ended because a stop decision was honoured. */
+function describeStopped(body) {
+  const lines = ['协作链路已终止（未交付产物）。']
+  const reason = typeof body?.stop_reason === 'string' ? body.stop_reason.trim() : ''
+  if (reason) lines.push(`终止原因：${reason}`)
+  const artifact = typeof body?.result === 'string' ? body.result : ''
+  // 终止前若已经跑出过产物，如实带出来：那可能是半成品，但也可能是唯一线索。
+  if (artifact) {
+    const preview = artifact.length > 1200 ? `${artifact.slice(0, 1200)}\n…（已截断，完整内容见 data.result）` : artifact
+    lines.push('终止时的产物：', preview)
+  }
+  lines.push('这是人工或控制面的终止决策，不是流程跑完。要重新交付请另起一个 thread_id。')
+  return lines.join('\n')
+}
+
 /** Decide what to say about one successful backend response. */
 function summarizeSuccess(status, data) {
+  let text
   if (status === 'pending_approval') {
     const payload = data?.payload ?? (Array.isArray(data?.payloads) ? data.payloads[0] : undefined) ?? {}
-    return describePending(payload)
+    text = describePending(payload)
+  } else if (status === 'done') text = describeDone(data)
+  else if (status === 'stopped') text = describeStopped(data)
+  else text = JSON.stringify(data)
+  return `${text}${describeGates(data)}`
+}
+
+/**
+ * 门禁回显：后端只在"这次调用真的碰过门禁"时才带 ``gates``。
+ *
+ * 撤销未命中必须显式提醒——"以为撤掉了、其实那条约束还在提示词里"是最容易在
+ * 后续轮次里误导人的状态，沉默比报错更贵。
+ */
+function describeGates(data) {
+  const gates = data?.gates
+  if (!gates || typeof gates !== 'object') return ''
+  const lines = []
+  if (gates.gate_miss) {
+    const missed = Array.isArray(gates.unmatched_gates) ? gates.unmatched_gates : []
+    lines.push(`⚠ 有门禁撤销目标未命中，这些约束仍然生效：${missed.join('；')}`)
   }
-  if (status === 'done') return describeDone(data)
-  return JSON.stringify(data)
+  if (gates.gate_feedback) lines.push(`门禁：${gates.gate_feedback}`)
+  else if (Array.isArray(gates.removed_gates) && gates.removed_gates.length) {
+    lines.push(`门禁：已撤销 ${gates.removed_gates.length} 条`)
+  }
+  return lines.length ? `\n${lines.join('\n')}` : ''
 }
 
 export const inject = ['tools']
+
+// 供离线自检使用（打包器忽略具名导出之外的符号）
+export { describeGates }
 
 export function apply(ctx, config) {
   ctx.tools.register({
@@ -356,6 +570,28 @@ export function apply(ctx, config) {
           description:
             'With replan on a human_escalation stop: partial adjusts the existing approach, full discards it and reworks the technical path. Defaults to partial.',
         },
+        gate_action: {
+          type: 'string',
+          enum: ['add', 'remove', 'clear'],
+          description:
+            'What to do with the run\u2019s active gates (the approved constraints every later step must obey). Default add = merge new_gates in and keep everything else. remove drops only the named gates and reports anything it could not match. clear wipes all of them and is refused unless confirm_clear is true.',
+        },
+        new_gates: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Gates to add. A gate may carry a stable key as `[gate:<id>]` (aligns with the A-side gate ids such as gate2.1) so it can later be removed by key instead of by wording.',
+        },
+        remove_gates: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Gates to remove, by stable key (`gate2.1`, `[gate:gate2.1]`) or by wording. Matching is key-exact, then normalized text, then a unique-substring fallback; anything unmatched is echoed back instead of silently ignored.',
+        },
+        confirm_clear: {
+          type: 'boolean',
+          description: 'Required with gate_action=clear. Without it the gates are left untouched and the response says why.',
+        },
       },
       required: ['thread_id', 'action'],
       additionalProperties: false,
@@ -365,9 +601,91 @@ export function apply(ctx, config) {
       const body = { thread_id: args.thread_id, action: args.action, comment: args.comment ?? '' }
       if (typeof args.extra_retries === 'number') body.extra_retries = args.extra_retries
       if (typeof args.plan_mode === 'string') body.plan_mode = args.plan_mode
+      // 只在真的给出门禁意图时才带这些字段：不带即"这次审批不碰门禁"，
+      // 后端默认的 add 会原样保留现有约束。
+      if (typeof args.gate_action === 'string') body.gate_action = args.gate_action
+      if (Array.isArray(args.new_gates) && args.new_gates.length) body.new_gates = args.new_gates
+      if (Array.isArray(args.remove_gates) && args.remove_gates.length) {
+        body.remove_gates = args.remove_gates
+      }
+      if (args.confirm_clear === true) body.confirm_clear = true
+
+      // 会触发重新规划的动作：提交后规划层要再跑一轮，审批请求本身可能拿不到
+      // 确定结果。这几个动作才值得做有界短轮询；approve/stop/retry_more 不改计划
+      // 版本，多读几次也读不出新结论。
+      const replans = args.action === 'revise_partial' || args.action === 'replan_full' || args.action === 'replan'
+      const stateUrl = endpointUrl(config, ENDPOINTS.state)
+
+      // 基线只读一次，用来分辨"这版计划到底有没有变"——因为 plan.version 由
+      // 规划层自己递增，只有拿到提交前的值才知道提交后是不是真的产出了新版本。
+      // 这一次是**提交前**的预读，不计入提交后的轮询上限。
+      let baseline = null
+      if (replans) {
+        const before = await getJson(`${stateUrl}/${encodeURIComponent(args.thread_id)}`, exec?.signal)
+        if (before.ok) baseline = readSnapshot(before.data)
+      }
+
       const result = await postJson(endpointUrl(config, ENDPOINTS.approve), body, exec?.signal)
+
+      // 传输层失败（fetch failed / 连接被掐断）时后端可能仍在跑图，此时的
+      // "报错"并不能证明决策没生效，唯一可靠的判断来自只读 /state。
+      const transportFailure = !result.ok && Object.keys(result.data ?? {}).length === 0
+
+      if (!replans && !transportFailure) {
+        if (!result.ok) return result
+        return { ...result, summary: summarizeSuccess(result.status, result.data) }
+      }
+
+      const poll = await pollStateBounded(
+        stateUrl,
+        args.thread_id,
+        exec?.signal,
+        baseline?.planSignature ?? null,
+      )
+
+      if (transportFailure) {
+        return {
+          ok: true,
+          status: 'rechecked',
+          data: { thread_id: args.thread_id, approved: false, poll },
+          summary: describeRecheck(poll, result.summary),
+        }
+      }
+
+      // 审批本身成功：把后端给的原话与短轮询结论并排展示，避免"审批成功了但
+      // 计划其实还没生成"被读成已完成。
+      const head = summarizeSuccess(result.status, result.data)
+      return {
+        ...result,
+        status: poll.stopReason === 'exhausted' ? 'pending_approval' : result.status,
+        summary: `${head}\n\n${describeRecheck(poll)}`,
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'langgraph_collab_stop',
+    description:
+      'Terminate a collaboration run. This is a pure control-plane write: it sets force_stop on the thread and releases its pending interrupt WITHOUT resuming the graph, so it never triggers an upstream model call and cannot be blocked by a planner/reviewer timeout or a 502 from the model gateway. Use it when a run must be stopped but approving with action=stop would itself hang. Idempotent: stopping an already-stopped thread reports already_stopped instead of failing.',
+    parameters: {
+      type: 'object',
+      properties: {
+        thread_id: { type: 'string', description: 'The thread_id of the run to terminate.' },
+        reason: {
+          type: 'string',
+          description: 'Why the run is being terminated. Recorded for audit only; never sent to a model.',
+        },
+      },
+      required: ['thread_id'],
+      additionalProperties: false,
+    },
+    output: { schema: RESULT_SCHEMA, render: renderResult },
+    async execute(args, exec) {
+      const body = { thread_id: args.thread_id }
+      if (typeof args.reason === 'string') body.reason = args.reason
+      const result = await postJson(endpointUrl(config, ENDPOINTS.stop), body, exec?.signal)
       if (!result.ok) return result
-      return { ...result, summary: summarizeSuccess(result.status, result.data) }
+      return { ...result, summary: describeStop(result.data) }
     },
   })
 

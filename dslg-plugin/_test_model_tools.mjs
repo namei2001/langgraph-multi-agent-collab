@@ -85,7 +85,14 @@ const SNAPSHOT = {
 // ---------------------------------------------------------------- 注册
 {
   const tools = collect()
-  check('registers four tools', tools.size === 4, [...tools.keys()].join(','))
+  // 新增 `langgraph_collab_stop` 后注册数是 5；这里断言确切名字而不只数个数，
+  // 免得下次增删工具时仅改一个数字就过。
+  check('registers five tools', tools.size === 5, [...tools.keys()].join(','))
+  check(
+    'stop tool registered',
+    tools.has('langgraph_collab_stop'),
+    [...tools.keys()].join(','),
+  )
   check(
     'model tools registered',
     tools.has('langgraph_collab_get_models') && tools.has('langgraph_collab_set_model'),

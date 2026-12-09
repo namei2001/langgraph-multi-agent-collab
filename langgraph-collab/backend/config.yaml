@@ -13,10 +13,19 @@
 #   MODELGO_API_KEY / DEEPSEEK_API_KEY
 # 各角色实际读取哪个变量，由下面各自的 api_key_env 决定，可按需改名。
 #
-# 当前分工（实测可用）：
-#   gemini  → ModelGo 网关上的 gemini-4-carbon
-#   gpt     → ModelGo 网关上的 gpt-6.1-sol
+# 当前分工：
+#   gemini  → ModelGo 网关上的 gemini-4-hydrogen
+#   gpt     → ModelGo 网关上的 gpt-6.2-sol
 #   deepseek→ DeepSeek 官方 deepseek-flash（即 DeepSeek-V4.1-Flash-1017）
+# 前两个模型名取自 ModelGo 公开目录（GET https://modelgo-web-api.modelgo.ai/api/v1/catalog/models），
+# 目录里确实存在这两个 id；但"目录里有"只说明可被路由，不等于本账号已实测通过。
+#
+# gemini 角色为何从 gemini-4-neon 换成 gemini-4-hydrogen：
+# 2026-12-07 的 i2v-002 任务在 gemini_plan 首步抛 503「no available model provider」。
+# 同 Key / 同模型 / 同 payload 复跑返回 200，说明是网关侧瞬时供给问题而非配置错误。
+# 目录数据里 gemini-4-neon 的 providers_count 只有 3，而 gemini-4-hydrogen / -carbon /
+# -argon / gemini-3.7-flash 都是 4——provider 越少越容易撞上瞬时无路可走。hydrogen 在
+# 实测里也更快（2.5s vs 18.9s）且单价更低（0.6375/3.1875 vs 1.5/7.5 USD per 1M）。
 
 workflow:
   # 规划回环上限（gemini_plan -> gpt_review -> human_approval）。
@@ -36,30 +45,66 @@ workflow:
   max_total_rounds: 12
   # 打回重做时注入的"最近一次失败摘要"字符上限。
   # 只保留归因原因、可执行指令与最新报错，更早的历史废稿不再回灌。
-  max_feedback_chars: 1200
+  # 从 1200 提到 3000：锚点制短句（见 gpt_review / gpt_refine 的格式要求）
+  # 下每条问题约 60~120 字符，1200 只够装 10 条左右，多问题计划会被 _clip
+  # 从尾部截断，末尾几条等于没提。3000 能装约 25 条，仍远小于单轮提示词预算。
+  max_feedback_chars: 3000
   # 首轮规划时从需求里裁剪出的摘要字符上限（存进状态字段 requirement_brief）。
   # 摘要会随执行/复核/修复三处提示词一起下发，太长会让每轮提示词线性膨胀。
   # 需求里内联给出的验收测试代码会被优先原样保留，不被摘要预算挤掉。
   max_requirement_chars: 4000
+  # 图内受控自动收敛的轮数上限（gpt_review -> auto_converge -> gemini_plan）。
+  # 仅在"局部微调（revision_scope=partial）+ 无 blocker + 规划预算未耗尽 +
+  # 上一版确有实质改动"时生效，收敛完仍要过审核，最终人工审批一定保留。
+  # 取 1 = 最多自动消化一轮局部修订，第二次审核必定回到人工。设为 0 关闭。
+  auto_converge_rounds: 1
+  # 落盘前结构预检的防空转阈值：同一个预检错误码连续出现这么多轮后，
+  # 不再调模型、直接交人工（认定"结构缺陷改不动"，继续重试只是烧预算）。
+  # 取 2 = 允许执行层按预检提示改一次结构，第二次还报同一码就停手。
+  # 换错误码会重新计数。设为 0 关闭升级（仍拦截并给修改条件，但会一直留在修复回环里）。
+  preflight_stall_limit: 2
+  # 跨错误码的全局防空转阈值：连续这么多轮被结构预检阻断，且**错误码集合没有
+  # 缩小**、**产出文件集合没有变化**时，判定为"换个缺陷接着撞"的空转，
+  # 不再调模型、直接交人工。
+  #
+  # 为什么需要第二条计数：上面那个按码计数只数"同一个码连了几轮"，换码就归零。
+  # 实测最常见的空转恰恰是换着码转——flat_package → missing_module → flat_package，
+  # 每轮都换码，按码计数永远够不到 2。这条不看码是否相同，只看"有没有收敛迹象"。
+  # 取 3 = 允许调整两轮（补 `__init__.py`、改 import 路径），第三轮还无收敛就停手。
+  # 设为 0 关闭该兜底（按码计数仍然生效）。
+  preflight_global_stall_limit: 3
 
 models:
+  # 三个角色默认都带 request_timeout: 120 秒 / max_retries: 1（见 graph.py 的
+  # DEFAULT_REQUEST_TIMEOUT / DEFAULT_MAX_RETRIES）。不写就是这两个值；确实
+  # 需要更长输出的角色可单独加 request_timeout 覆盖，但不要靠"不设"来换，
+  # 因为底层 OpenAI SDK 的 read 默认是 600 秒、重试默认 2 次，一次卡住的上游
+  # 调用会让请求挂近半小时：调用方先放弃，服务端节点还停在原地。
   gemini:
     provider: openai
-    name: "gemini-4-carbon"
+    name: "gemini-4-hydrogen"
     base_url: "https://api.modelgo.ai/v1"
     api_key_env: MODELGO_API_KEY
     temperature: 0.3
+    # 实测这份 i2v 需求（3728 字符、要求详尽）用 gemini-4-neon 生成完整计划要
+    # 236~239 秒，超过默认的 120 秒。规划角色本来就是最慢的一环，这里单独放宽到
+    # 300 秒；gpt / deepseek 保持默认 120 秒不动。
+    request_timeout: 300
     # 该模型是推理模型：实测 reasoning 通常 500~700 tokens，但遇到过
     # 单次推理吃掉 4093 tokens、正文为空并抛 LengthFinishReasonError 的情况。
     # 上下文有 1M，给足预算换稳定，别在这里抠。
     max_tokens: 32768
   gpt:
     provider: openai
-    name: "gpt-6.1-sol"
+    name: "gpt-6.2-sol"
     base_url: "https://api.modelgo.ai/v1"
     api_key_env: MODELGO_API_KEY
     temperature: 0.2
-    max_tokens: 8192
+    # gpt 这一角色扛的是"审核官"，输出的是逐条问题清单，正常情况下正文远小于
+    # 32768；给到 32768 是为推理/长清单留余量，不是因为实测吃满过。
+    # 注意：gpt-6.2-sol 的响应头 X-Modelgo-Usage 里没有 thinking_tokens 字段，
+    # 所以上面 gemini/deepseek 那种"推理吃掉额度"的描述不能直接照搬到这里。
+    max_tokens: 32768
   deepseek:
     provider: deepseek
     name: "deepseek-flash"
@@ -69,7 +114,7 @@ models:
     # 同样是推理模型，而且比 gemini 更能"想"：实测同一个「写 CSV 解析器 + 测试」
     # 的任务，思考段落吃掉 14174 tokens 才肯写正文；给 8192 时 reasoning 会吃满
     # 全部额度、正文为空，表现为解析失败「响应为空」。
-    max_tokens: 32768
+    max_tokens: 65536
     # 注意：这里刻意不关闭 thinking。DeepSeek 官方模型默认开思考，
     # 而 thinking 模式不支持 tool_choice，所以结构化输出走"提示词约束 + 正文解析"
     # （见 structured.py），不再用 with_structured_output。
@@ -88,6 +133,13 @@ sandbox:
   max_files: 50
   # 产物总字节上限，防止模型吐一个巨型文件把磁盘打满
   max_bytes: 2000000
+  # 落盘模式契约（决定"声明路径里的目录层级"怎么处理）：
+  #   flat         只留最后一段，全部平铺到一个工作目录（历史口径，默认）；
+  #   package_tree 按声明的相对路径逐级建目录落盘，保留子包层级，并给含 .py
+  #                的目录补 __init__.py——这样不同子包下的同名文件不会互相覆盖。
+  # 默认保持 flat：切换会改变"同一份产物落成哪几个文件"，属于行为变更，
+  # 由使用者显式开启。预检的 flat_package 判据跟随此开关（package_tree 下不再报）。
+  layout: "flat"
 
 prompts:
   gemini_plan:
@@ -96,13 +148,51 @@ prompts:
       请明确目标、核心路径或分析框架（approach）、编号步骤（S1, S2...）、验收标准与风险点。
       - 局部微调（partial）：保留已认可的 approach 与未受影响步骤，仅修改问题步骤并在 revision_notes 说明改动。
       - 方向重构（full）：重新设计 approach 与整体步骤。
+      篇幅约束（控制单轮成本，不影响覆盖度）：
+      - 步骤数不超过 6 个；宁可把细节写进同一歩，也不要拆成更多步。
+      - 不要复述需求原文，不要写背景铺垫；每一步只写"做什么 + 验收怎么判定"。
+      - 局部微调时只输出需要改动的步骤，不要重抄未受影响的步骤全文。
+      修订对账（收到锚点制审核意见时必须遵守）：
+      - 审核意见形如 [级别][锚点] 问题 -> 最小修改条件，请逐条对账，不要合并或跳过。
+      - 在 revision_notes 里按同一锚点逐行回应：命中则写改在哪个步骤、怎么改；
+        未命中（认为该意见不成立）则写一句不采纳的理由，不要静默丢弃。
+      - blocker 必须当轮消解；major 若本轮不动，要在对应步骤里写明阶段或验收条件，
+        让执行层带着条件推进。
   gpt_review:
     system: |
       你是严格的技术与方案审核官。评估计划的整体方向、步骤完整性、边界条件与风险控制，
       输出 approved、revision_scope（none/partial/full）与具体问题列表。
+      审核纪律（防止发散，不降低标准）：
+      - 只列会实质影响正确性、可验证性或数据安全的问题；同一条要求不要拆成多条重复项。
+      - 已经在计划里明确处理过的事项不再重复提出；若只是措辞或篇幅偏好，不要判 blocker。
+      - 每条问题必须给出可执行的修正方向，并指明它属于 blocker 还是 major。
+
+      严重级别判定（blocker 是稀缺资源，只有以下四类才配得上）：
+      - 架构冲突：计划的技术路径与需求已明确的架构前提或既有系统结构相互矛盾，照此执行必然推倒重来。
+      - 数据/产物损坏或越权：会覆盖、丢失、污染既有数据或产物，或越过需求划定的写入范围/权限边界。
+      - 核心契约不可行：需求写死的输入输出契约、接口签名或验收判据，在计划里无法成立。
+      - 门禁逻辑矛盾：计划内部或与需求的可靠性要求（去重、可追溯、防重复计费等）自相矛盾，无法判定是否达标。
+      除上述四类之外，一律归 major（应改但不阻塞推进）或 minor（可忽略/可后续优化）。
+      "写得更详细""补充文档""措辞不清""步骤可以合并/拆分""缺少非必需的边界说明"都不是 blocker。
+      当本轮没有任何新增 blocker 时，允许放行：approved=true、revision_scope=partial，
+      并在 issues 里用 major/minor 标明遗留项，同时把这些遗留项写进带阶段或验收条件的描述
+      （例如"随 S3 一并补齐""验收时校验 X"），让执行层带着条件推进，而不是卡住等人。
+
+      输出格式（硬要求，防截断）：每条问题的 problem 与 suggestion 都写成一行紧凑锚点短句——
+      [级别][锚点] 问题 -> 最小修改条件
+      其中"锚点"填定位信息（步骤编号如 S2，或小节/字段名）；"最小修改条件"写达到什么就能放行，
+      不要写大段论证。单条控制在 120 字符内，整份问题列表控制在 3000 字符内。
   deepseek_execute:
     system: |
       你是严谨的落地执行工程师。严格按已获批计划执行，如实输出产物、执行期原始日志及报错/假设。
+      输出格式（硬要求）：只输出一个 JSON 对象，字段为 artifact / logs / errors。
+      - artifact 放可直接运行的完整代码（多文件用代码块标记文件名），不要放"我打算怎么做"的说明；
+      - logs 放执行期原始日志或测试输出，没有就写空字符串；
+      - errors 放当前报错，没有就写空字符串。
+      禁止在 JSON 之外输出步骤清单、前言或总结；不要用 markdown 围栏包裹整个 JSON。
+    # 格式没对上时再要一次（真实第二次请求，各自记一条账）。只对解析失败生效，
+    # 超时/网络错误不重试——那些重问一遍只是把同样的失败再花一次钱。
+    repair_attempts: 1
   gpt_refine:
     system: |
       你是质量复核与方案优化专家。结合原计划、执行反馈与上一轮修复的 remaining_errors / verification_passed 判断是否达标。
@@ -118,8 +208,16 @@ prompts:
       - 参数遗漏、单测断言未对齐、格式/导入/类型错误一律算 EXECUTION_ERROR，不要打回 GEMINI。
       - 同一处连续多轮修不好时，优先怀疑方案前提，不要继续让执行层猜。
       - actionable_feedback 要写到能被下一节点直接照做的粒度（文件/函数/分支级，或方案的哪一步哪个假设不成立）。
+      输出格式（硬要求，防截断）：
+      - actionable_feedback 用紧凑锚点短句，每条一行：[级别][锚点] 问题 -> 最小修改条件，
+        锚点填文件/函数/步骤编号；单条 120 字符内，整体 3000 字符内。
+      - reason 只写一句归因结论；不要复述日志原文，日志已由沙箱字段客观提供。
   deepseek_fix:
     system: |
       你是精准的问题修复工程师。按修正计划修复当前产物，输出 final_artifact、changelog、
       remaining_errors（无残余问题时置空字符串 ""）与 verification_passed（是否通过校验）。
       注意：后端会在沙箱里真实复跑 pytest 并覆盖这两项，如实填写即可，不要为了"通过"而虚报。
+      输出格式（硬要求）：只输出一个 JSON 对象，字段为 final_artifact / changelog /
+      remaining_errors / verification_passed。不要输出步骤清单、前言或总结，
+      不要用 markdown 围栏包裹整个 JSON。
+    repair_attempts: 1

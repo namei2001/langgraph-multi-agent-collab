@@ -137,14 +137,18 @@ async def test_get_models_reports_every_role(client):
         "max_iterations": 3,
         "max_local_retries": 3,
         "max_total_rounds": 12,
-        "max_feedback_chars": 1200,
+        "max_feedback_chars": 3000,
         "max_requirement_chars": 4000,
+        "auto_converge_rounds": 1,
+        "preflight_stall_limit": 2,
+        # 跨错误码的全局防空转阈值。这份临时配置没写该键，取端点默认值 3。
+        "preflight_global_stall_limit": 3,
     }
 
     assert set(body["roles"]) == {"gemini", "gpt", "deepseek"}
     gemini = body["roles"]["gemini"]
     assert gemini["provider"] == "openai"
-    assert gemini["name"] == "gemini-4-carbon"
+    assert gemini["name"] == "gemini-4-hydrogen"
     assert gemini["base_url"] == "https://api.modelgo.ai/v1"
     assert gemini["api_key_env"] == "MODELGO_API_KEY"
     assert gemini["temperature"] == pytest.approx(0.3)
@@ -266,7 +270,7 @@ async def test_patch_can_clear_base_url_and_api_key_env(client):
     assert r.json()["models"]["roles"]["gemini"]["base_url"] is None
 
     # 没传的字段保持原样
-    assert _disk_models(config_file)["gemini"]["name"] == "gemini-4-carbon"
+    assert _disk_models(config_file)["gemini"]["name"] == "gemini-4-hydrogen"
 
 
 async def test_patch_low_max_tokens_warns_about_reasoning_budget(client):

@@ -145,9 +145,11 @@ sandbox:
   timeout_seconds: 120
   max_files: 50
   max_bytes: 2000000
+  layout: "flat"           # flat（默认）| package_tree，见下文"落盘模式"
 ```
 
-- **产物还原**：`artifact_files.py` 识别这些形态——markdown 围栏、`文件名:` 标签行
+- **产物还原**：`artifact_files.py` 识别这些形态——markdown 围栏（``` 与 ~~~，收尾围栏
+  必须与开启围栏同字符）、`文件名:` 标签行
   （模型实际最常用的写法，含「已创建 x.py：」这种带说明的前缀）、`# === x.py ===`
   注释横幅、`=== x.py ===` 裸横幅（实测首轮产物就这么写，修复轮才补 `#`）、
   `===== FILE: x.py =====` 带标签词的横幅、`文件：x.py` 这种**标签词前置**（冒号在
@@ -159,6 +161,16 @@ sandbox:
   `from __future__ import annotations` 会把测试文件命名成 `test___future__.py`）。
   另外代码后面常跟「`=== 运行方式 ===`」这类说明小节，它不是文件名但会污染代码，
   因此在该处截断。
+- **标签行 → 围栏的路径继承**：围栏自己不带文件名时，向前回看**紧邻**的非空行
+  （中间允许 1 个纯空行），若该行是"独立标签行"（剥掉首尾空白与可选的反引号/引号
+  包裹后，行尾是**单个**半角 `:` 或全角 `：`，且左侧像相对路径）就把路径继承进块首。
+  三条收敛条件防止把说明性冒号句当路径：左侧再出现冒号即丢弃（`说明：如下：`）、
+  左侧必须是纯 ASCII 路径字符（`注意以下事项：` 挡掉）、不带目录时后缀须在白名单
+  扩展名里（`LeaseState.RESERVED:` 挡掉）。块内路径优先级是
+  **围栏内显式 `# path:` > 紧邻标签行继承 > 默认命名**；标签行**只被紧邻的下一个
+  围栏消费一次**，中间夹一行普通文本、或隔两个以上空行都不再继承。继承来的路径同样
+  过 `safe_relative_path`，越界（`../../x.json:`、`/etc/passwd:`、`C:/x.py`）直接报错，
+  不会因为"看着不像路径"被静默跳过、改写成合法文件名落盘。
 - **回填口径**：执行阶段把真实 pytest 输出写进 `ExecutionReport.logs`、失败摘要写
   `ExecutionReport.errors`；修复阶段把复跑结果回填 `FixReport.verification_passed` /
   `remaining_errors` / `verification_logs`，并同步 `ExecutionReport.errors`，而
@@ -171,6 +183,54 @@ sandbox:
   `not_applicable=True` 且 `ok=True`、`errors=''`，`summary` 写明跳过原因，原始 pytest
   输出仍留在日志尾部备查。若把它当失败，文字任务会被推进修复回环，而模型写再多文字也
   变不出"测试全绿"，只能耗尽轮次停在中断上。注意：写坏的测试文件仍算失败。
+- **落盘模式**：`sandbox.layout` 决定声明路径里的目录层级怎么落盘，两种模式是**语义契约**，
+  对同一份产物给出不同的文件集合：
+  - `flat`（默认，历史口径）：只留最后一段，全部平铺。`pkg/mod.py` 落成 `mod.py`，
+    不同目录的同名文件退化成 `_dupN`；
+  - `package_tree`：按声明路径逐级建目录、保留子包层级，含 `.py` 的目录自动补
+    `__init__.py`（模型自己写了就以它为准，不覆盖）。不同子包下的同名 `test_x.py`
+    不会互相覆盖，pytest 也不需要额外加载器或 `sys.path` 注入。
+  
+  `package_tree` 下会一并收下认得出来的非 Python 数据文件（如
+  `configs/pipeline_config.json`），否则 `tests/` 里读配置的用例必然失败；写盘前会
+  摘掉那行 `# path:` 声明——它对 Python 是无害注释，对 JSON 就是非法字符。纯数据
+  目录不补 `__init__.py`。模式写错（如 `package-tree`）在 `Sandbox` 构造期就抛错，
+  不会静默退回 `flat` 让人误以为包层级生效了。
+  
+  进入 `open()` 的路径一律过 `safe_relative_path`：逐段白名单校验、拒绝绝对路径与
+  `..` 穿越，写盘前再校验一次解析后仍在工作目录内。`flat` 下遇到带 `/` 的声明名直接
+  报错，不做静默压平兜底。
+- **落盘前结构预检**：`Sandbox.run` 在落盘前先调 `preflight.run_preflight`，检查产物的
+  包层级能否自洽——声明的 `pkg/__init__.py` / `pkg/mod.py` 与实际落盘形状是否一致
+  （`flat` 下 `plan_files` 会把 `pkg/mod.py` 压平成 `mod.py`）、本地模块 import 是否都有
+  对应文件。预检与落盘必须看同一批文件：`run_preflight` 的 `layout` 与
+  `include_non_python` 要和 `Sandbox.run` 一致（不传 `include_non_python` 时按 `layout`
+  推断，`package_tree` 收、`flat` 不收）。
+  三个拦截码：`flat_package`（声明了包目录但落盘会压平，仅 `flat` 模式成立）、
+  `missing_module`（import 了不存在的本地模块）、`empty_tree`（没有任何可落盘的
+  Python 文件）。命中时返回
+  `skipped=True` + `preflight_code` + `preflight_summary`，**不动工作目录**，让调用方
+  直接调头去改结构。`no_python`（纯文字产物）不算结构错误，走既有 `NoCodeArtifact` 语义。
+  预检不判业务对错，只看文件与 import 的结构能否自洽。
+  import 白名单取自解释器自报的 `sys.stdlib_module_names`（另加 `pytest`/`_pytest`
+  等测试框架内部名），手写清单不再维护——早期漏掉 `__future__`，把所有
+  `from __future__ import annotations` 的文件都判成"缺本地模块"，合规包结构被直接拦下。
+- **防空转阈值**：`gpt_refine` 按预检错误码计数（`preflight_stall`），**同一码连续
+  `workflow.preflight_stall_limit` 轮**（默认 2，0 关闭）就认定"结构缺陷改不动"，
+  不再调模型、直接交人工并写明改法；换错误码则重新计数。
+- **跨错误码的全局防空转**：按码计数有个盲区——换着码转的空转（`flat_package` →
+  `missing_module` → `flat_package`）每轮都换码，计数永远归零，于是每轮白烧一次模型
+  调用而产物一个字节没变。`gpt_refine` 另外维护一条**不分码**的连续计数
+  `preflight_fail_streak`（本轮被阻断 +1，通过或无阻断码归零），并在同时满足三条时
+  直接交人工：①`preflight_fail_streak >= workflow.preflight_global_stall_limit`
+  （默认 3，0 关闭）②错误码集合没缩小（本轮不是上一轮的真子集）③产出文件集合没变
+  （`last_artifact_files` 逐轮递进比对，不与首轮比）。两个集合都先过
+  `_normalize_set`：统一分隔符、去 `./` 前缀，并剔除 `__pycache__` / `.pytest_cache`
+  / `.mypy_cache` / `.ruff_cache` 与 `.pyc` / `.pyo` / 临时探针残件——缓存文件名带哈希，
+  算进集合会让"文件集合没变"永远不成立。只有 `BLOCKING_CODES` 计入失败码集合，
+  `no_python`（纯文本产物）不算。早退时把轮数、阈值、码集合、未变化的文件集合、
+  既有 `active_gates` 原文与建议方向写进 `revised_plan.actionable_feedback` 与状态
+  字段 `global_stall_reason`，**不清空活动门禁**。
 - **隔离**：子进程环境变量走白名单（只留 `PATH`/`SYSTEMROOT` 等系统项），API 密钥不会
   漏进被测代码。
 
@@ -191,6 +251,7 @@ uvicorn server:app --host 127.0.0.1 --port 8000
 | GET | `/health` | 健康检查；postgres 分支会真正探活连接池，异常返回 503 |
 | POST | `/submit` | 发起任务，跑到人工审批断点，返回 `pending_approval` 载荷 |
 | POST | `/approve` | 对断点做分级审批：`approve` / `revise_partial` / `replan_full` / `retry_more` / `stop` / `replan` / `retry` / `execute` |
+| POST | `/stop` | 纯控制面终止：只置 `force_stop` 并释放断点，**不恢复图执行**，因此不会触发任何上游模型调用 |
 | GET | `/state/{thread_id}` | 查看当前状态与待执行节点（`next`） |
 | POST | `/stream-workflow` | SSE 推送各阶段流转 |
 | POST | `/resume-workflow` | SSE 从断点续跑 |
@@ -199,6 +260,19 @@ uvicorn server:app --host 127.0.0.1 --port 8000
 
 `/approve` 与 `/resume-workflow` 在续跑前会检查断点是否真的存在：
 thread 不存在返回 404，已跑完返回 409，避免 `Command(resume=...)` 重放上一轮造成"假成功"。
+
+**审批断点上的 `action="stop"`** 是独立的终止动作，不属于
+`approve` / `revise_partial` / `replan_full` 那一组"改不改计划"的尺度：
+
+- 它在 `human_approval_node` 里于动作归一化**之前**被识别，直接置 `force_stop=True`，
+  路由走 `END`，不再发起规划或执行。不会被兜底成 `revise_partial` / `replan_full`——
+  那样会把"停下来"变成"再改一版"，计划版本又加一、模型又被调一轮。
+- 计划本体（`version` / `steps` / `review`）与 `active_gates` 原样保留，人工事后能看见
+  自己停在哪一版、当时有哪些门禁生效。
+- 终态响应的 `status` 是 `stopped`（附 `stop_reason`），不是 `done`；`/state` 的
+  `approval_stage` 也如实报 `stopped` 而不是 `revision_requested`。
+- 与 `POST /stop` 的区别：`/stop` 是纯控制面写入、**不恢复图**，任何阶段都能用；
+  `action="stop"` 走正常恢复路径，适用于停在审批断点、恢复本身不会卡在上游调用上的场景。
 
 `/submit` 遇到**同一 thread_id 还停在断点上**时返回 409：否则 LangGraph 会把新输入
 并进旧状态、原样返回上一轮的审批载荷，调用方会误以为"新任务已经规划好了"。
@@ -213,7 +287,8 @@ thread 不存在返回 404，已跑完返回 409，避免 `Command(resume=...)` 
 - `event: node_done`：节点完成
 - `event: interrupt`：停在断点，`data.stage` 指出断点阶段
 - `event: error`：出错，**不会**再追加 `done`
-- `event: done`：终态，`{status, result, report}`
+- `event: done`：终态，`{status, result, report}`；`status` 为 `completed`（正常跑完）
+  或 `stopped`（被终止，额外带 `stop_reason`）
 
 遇到 `interrupt` 时不要提前发 `done`，客户端拿同一个 `thread_id` 递归调用 `/resume-workflow` 续读。
 
@@ -245,23 +320,32 @@ thread 不存在返回 404，已跑完返回 409，避免 `Command(resume=...)` 
 cd backend && pytest -v
 ```
 
-测试全部使用假模型（`fakes.py`）与真实子进程 pytest，不联网、不需要 API 密钥（共 350 例）：
+测试全部使用假模型（`fakes.py`）与真实子进程 pytest，不联网、不需要 API 密钥（共 643 例）：
 
-- `test_structured_output.py`（31）— 提示词注入、推理段落/围栏剥离、多候选 JSON 提取与截断检测、Pydantic 校验报错、空响应诊断
+- `test_structured_output.py`（43）— 提示词注入、推理段落/围栏剥离、多候选 JSON 提取与截断检测、Pydantic 校验报错、空响应诊断
 - `test_sandbox.py`（59）— 产物还原（围栏/文件名标签/注释横幅/裸横幅/带 FILE 标签的横幅/标签词前置的 `文件：x.py`/RST 标题/`# path:` 路径声明/裸源码）、说明小节截断、枚举成员不被误当文件名、`# path:` 多文件切块、文件名安全、沙箱真实跑 pytest 的通过/失败/超时/跳过、无测试可跑时的"不适用"语义、回填口径、每轮落盘前清理同目录残留、`--collect-only` 证据
 - `test_sandbox_integration.py`（10）— 执行与修复节点接沙箱后的真实回填、模型虚报被翻转、与收敛路由联动、修干净后清空已完成 `patches` 并盖 `has_runtime_error`
+- `test_artifact_layout.py`（50）— 落盘模式契约与路径安全：`flat` 压平 vs `package_tree` 保层级、双胞胎 `test_x.py` 在两种模式下的隔离与 `_dupN` 改名边界、模型自写 `__init__.py` 不被覆盖、纯数据目录不补 `__init__.py`、`safe_relative_path` 拒绝九种穿越/绝对路径与非法字符、预检按 `layout` 分流 `flat_package`、预检与落盘同口径收非 Python 数据文件、`# path:` 声明从 JSON 里剥离、落盘前最后那道闸与模式无关（`flat` 拒绝带目录名、`package_tree` 拒绝穿透名且不写盘）、三种真实沙箱落盘执行（含数据文件内容可解析）、`build_sandbox` 读 `layout` 且拒绝拼错的模式名
+- `test_extract_blocks_label_path.py`（31）— 标签行 → 围栏的路径继承：JSON 围栏继承 `configs/pipeline_config.json`（不退化为 `module_1.json`，端到端落盘且 `json.loads` 通过）、反引号/引号包裹与全半角冒号、围栏内 `# path:` 覆盖标签且只消费一次、单次消费不污染后续围栏、中间夹说明文本或两个以上空行不继承、四个越界标签（`../../`、`/etc/passwd`、`C:/`、`a/../..`）在写盘前被拒且沙箱不留文件、五类自然语言冒号句与枚举成员不被误判、点开头的 `.env` 被认成路径但由落盘白名单拒绝、继承路径在 `flat` 下照旧压平、预检与落盘同口径看见继承来的数据文件
+- `test_preflight.py`（33）— 落盘前结构预检：包层级压平/本地模块缺失/空树三种拦截码、纯文字产物不误判为结构错误、同一码连续 `preflight_stall_limit` 轮触发早退（不调模型直接交人工）、换错误码重新计数、标准库白名单取自解释器（`__future__` 等不再误判为缺本地模块、第三方库仍如实报告）
+- `test_preflight_global_stall.py`（20）— 跨错误码的全局防空转：码间摆动 + 文件不变触发早退、码集合真子集缩小视为有效收敛、同码但文件集合变化放行、通过一轮后连续计数归零并从 1 重数、`no_python` 不计失败轮次、触发时活动门禁保留且缓存/临时残件不干扰文件集合比对、阈值 0 关闭该兜底、`_normalize_set` 的缓存剔除与回显文案要素
 - `test_requirement_brief.py`（27）— 需求摘要裁剪（内联验收代码原样保留/正文与代码配额）、三处下游提示词注入、验收文件硬校验（`_expected_acceptance_files` 只认显式 `# path:` 声明、`_acceptance_name` 归一化 `--collect-only` 的节点 id 前缀、`_acceptance_gate` 在未收集/收集报错/不适用时判缺、复核改判 FAIL 且补 patches 与一致的 feedback）、沙箱元数据落进状态、整图收敛与不收敛的对照
 - `test_env_file.py`（7）— `.env` 解析、进程环境优先、启动脚本与 `.env.example` 不含真实密钥
 - `test_attribution_routing.py`（52）— 归因分流：`_resolve_attribution` 的字段补齐与"判 PASS 但客观报错非空"纠偏、五分支路由、连续执行层返工升级（默认容忍 2 轮，第 3 轮升级）、两类误判的边界防护、规划预算闸门、全局轮次闸门、旧式三分支兼容、`human_escalation` 挂起的 replan/retry/stop、上下文瘦身（`_clip` / `_failure_digest` 带 `error_type`）
+- `test_gate_preservation.py`（18）— 活动门禁跨版本保留：只有 `approve` 才把人工意见升级为门禁、合并只增不减且整行去重、归因修订保留门禁并在进度流回显条数、三种规划模式（归因/局部微调/方向重构）的提示词都带上门禁、无门禁时片段为空串、升级路径追加约束不替换旧约束
+- `test_gate_entry_ops.py`（38）— 门禁条目级撤销与清理：`[gate:<id>]` 稳定键提取与 `gate2.1`/`gate2_1`/`gate2-1` 归一、NFKC 全角折半角与序号/前缀/引号归一、键精确→文本归一→唯一子串三级匹配、子串命中多条按未命中不猜、未命中强回显（`gate_miss` + `unmatched_gates` + 仍生效清单）、部分命中只删命中项、`clear` 缺 `confirm_clear` 不生效、列表输入经 `_gate_payload` 透传、`stop` 与门禁变更同给时先改门禁再短路、`/approve` 响应只在真碰过门禁时带 `gates`
+- `test_approval_stop.py`（13）— `human_approval` 断点 `action="stop"`：不再被 `_normalize_action` 兜底改写成 `revise_partial`、`force_stop` 置真且不触发返工模型调用、计划版本与内容不动、`active_gates` 保留、`/stop` 与 `/approve` 两条停机路径语义一致
+- `test_control_plane.py`（10）— `/stop` 纯控制面隔离：停止路径一旦触碰 `ainvoke`/`astream` 就断言失败（证明不与模型调用耦合）、幂等 `already_stopped`、404/422、`human_escalation` 可停、写入失败返 502 且不留"已停止"假象、停止不推进图、停后 `approve` 返 409
 - `test_final_alignment.py`（14）— 字段口径、修复回写保留原始日志、提示词透传、审批路由（含规划预算耗尽转人工决策）
 - `test_convergence_fallback.py`（13）— 双条件客观收敛的优先级与兜底、超限后按最近归因选重试起点
-- `test_graph_flow.py`（11）— 真实 LangGraph 运行时的全链路、分级回环、二次中断、规划预算挂着等人工定夺、跨进程恢复
+- `test_graph_flow.py`（20）— 真实 LangGraph 运行时的全链路、分级回环、二次中断、规划预算挂着等人工定夺、跨进程恢复
 - `test_recovery_paths.py`（28）— 人工卡点保护（`plan_origin` 的 `user_revise` 在人工未放行时不被归因改写覆盖）、规划预算断点的 execute/replan/stop 三分支与决策词归一、修复预算耗尽断点支持 `revise_partial`/`replan_full`/`replan`/`retry_more`、两个预算断点对称的 `human_comment` 审计留痕（含"穿过后一轮归因清空仍保留"）、`reasoning_effort` 透传与空正文诊断
-- `test_server_api.py`（27）— 6 个核心端点（另有 2 个模型配置端点由 `test_models_endpoint.py` 覆盖），含 404/409/422/503 与 SSE 事件序列，含 `human_escalation` 挂起后的 `replan` 续跑
+- `test_server_api.py`（30）— 7 个核心端点（另有 2 个模型配置端点由 `test_models_endpoint.py` 覆盖），含 `/stop`、404/409/422/503 与 SSE 事件序列，含 `human_escalation` 挂起后的 `replan` 续跑
 - `test_models_config.py`（8）— 三个模型角色按缺失密钥独立降级（缺一个不拖死另外两个）
 - `test_models_endpoint.py`（25）— `GET`/`PATCH /config/models`：快照结构与"绝不含密钥"、单字段热更新、注释保留、跨角色隔离、非法参数 422、缺密钥单角色降级、行级改写安全网
-- `test_provider_routing.py`（12）— provider 路由、网关密钥跨角色复用、思考模式开关和 `extra_body`
-- `test_service_scripts.py`（26）— 自启动脚本的硬约束：`.cmd` 纯 ASCII、`.ps1` 带 UTF-8 BOM、路径全部由脚本自身位置推导（无写死盘符/用户名）、不含密钥、参数默认值、`RunLevel Limited` 与不限执行时限
+- `test_provider_routing.py`（19）— provider 路由、网关密钥跨角色复用、思考模式开关和 `extra_body`
+- `test_service_scripts.py`（65）— 自启动脚本的硬约束：`.cmd` 纯 ASCII、`.ps1` 带 UTF-8 BOM、路径全部由脚本自身位置推导（无写死盘符/用户名）、不含密钥、参数默认值、`RunLevel Limited` 与不限执行时限
+- `test_usage_reporter.py`（61）— token 用量统计的口径与落盘
 
 打真实 API 的验收脚本不在 pytest 里（会花钱、会慢）：
 
@@ -361,6 +445,34 @@ done/fix/exhausted 三分支）——这也是既有测试能一字不改通过�
 置 None、`iterations` 与 `consecutive_execution_errors` 归零）。必须清：`_get_current_errors`
 以 `fix` 为最高优先级，旧方案的残余报错会盖住新方案执行后的真实状态，让新方案
 即使执行干净也永远被判 FAIL，形成"换方案也救不回来"的死循环。
+
+**活动门禁跨版本保留。** 人工 `approve` 时写下的 `comment` 会被 `_merge_active_gates`
+升级成"活动门禁"存进 `state["active_gates"]`，三种规划模式的提示词都带上它。
+归因自动升版那条路不经过人工审批，用户看不到"意见被清空"这件事，因此它**不清空**
+门禁：`human_comment` 照旧置空（旧意见进 `human_comment_audit`），但 `active_gates`
+原样保留，并在进度流里回显"归因修订保留 N 条活动门禁（人工此前已批准，本次不清空）"。
+合并口径是**只增不减**且按整行去重：后续人工意见只能追加约束，不能隐式抹掉旧约束；
+升级路径（`human_escalation` 收到非 stop 决策）同理，追加而不替换。
+
+**门禁的条目级撤销与清理。** 只有"只增不减"时，一条过期约束的唯一出口是整块
+re-plan，而那会把**所有**门禁一起冲掉。`/approve` 现在接受 `gate_action`
+（`add` 缺省 / `remove` / `clear`）、`new_gates`、`remove_gates`、`confirm_clear`，
+由 `apply_gate_changes` 统一处理：
+
+- **稳定键。** 每条门禁可以带 `[gate:<id>]` 前缀（`gate2.1`、`gate3.4` 这类编号也能
+  直接写在行首），键按"大小写 + `_`/`.`/`:`/`/`/空格一律折成 `-`"归一，所以 A 侧
+  写 `gate2.1`、测试函数名写 `gate2_1` 指向同一条。
+- **三级匹配。** 显式稳定键精确匹配 → 归一化文本匹配（NFKC 折全角、去列表前缀与
+  序号、去空白、去无信息引导词）→ 唯一子串回退；同一个目标命中多条时**不猜**，按
+  未命中处理。
+- **未命中不许静默。** 撤不掉的目标写进 `unmatched_gates` 并置 `gate_miss=True`，
+  回显里同时列出未命中项与仍在生效的清单——"以为撤掉了、其实那条约束还在提示词里"
+  是最容易误导后续轮次的状态。响应里只有**真的碰过门禁**时才带 `gates` 块。
+- **`clear` 必须显式确认。** 缺 `confirm_clear=True` 时原样保留并说明原因，默认动作
+  永远是 `add`。
+- **先改门禁再停机。** `action="stop"` 与门禁变更同时给出时，先做门禁步进与回显，
+  再置 `force_stop=True` 短路退出，两种意图都落地；计划版本与内容不动，`active_gates`
+  保留。
 
 上下文瘦身：打回时只带【原始需求】+【最新一版计划】+【最近一次失败摘要】
 （`_failure_digest` 只装归因类型、归因原因、可执行指令、最多 5 条待修目标、最新报错，并用

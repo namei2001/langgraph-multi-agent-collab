@@ -12,8 +12,10 @@
 
 import os
 import re
+import unicodedata
 from pathlib import Path
-from typing import Annotated, Any, Literal, Optional, TypedDict
+from urllib.parse import urlparse
+from typing import Annotated, Any, Literal, NamedTuple, Optional, Sequence, TypedDict
 
 import yaml
 from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage
@@ -32,6 +34,7 @@ from structured import invoke_structured
 
 from artifact_files import has_test_files
 from config_store import load_config_file
+from preflight import BLOCKING_CODES
 
 # 需求摘要里要原样保留的代码块（用于挑出内联给出的验收测试）
 _CODE_FENCE_RE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
@@ -102,6 +105,467 @@ class CollaborationState(TypedDict, total=False):
     # 一出就又被闸门判"预算耗尽"，白白烧一次 API 调用。由两个中断节点
     # 在人工明确要求"继续规划"时写入。
     extra_plan_budget: int
+    # ---- 审批阶段标记（新增）----
+    # "当前这一版计划处于哪个审批阶段"，取值 pending / approved / revision_requested。
+    #
+    # 为什么需要它：``review`` 是 GPT 在 gpt_review 那一刻给出的**历史判决**，
+    # 一旦人工放行，``review.approved`` 仍是 False（那确实是 GPT 当时的意见），
+    # 于是快照里同时出现 human_approved=True 与 review.approved=False，两个字段
+    # 各自为真、放在一起却互相打脸，读状态的人无法判断"这版计划到底批了没"。
+    # 这里不改写 ``review``（改写等于篡改审核证据），而是新增一个描述**当前阶段**
+    # 的字段，让"历史判决"与"当前阶段"各说各的事。
+    approval_state: str
+    # 本轮已执行的"图内自动收敛"次数。由 ``auto_converge_node`` 自增，
+    # 由 ``route_after_review`` 读取，用来把自动收敛限制在配置的轮数内。
+    auto_converge: int
+    # 送去自动收敛的那一版计划的内容指纹（见 ``_plan_signature``）。
+    # 审核后拿它和当前计划比一次：一致说明规划层没实质改动，再收敛只是原地重审。
+    auto_converge_signature: str
+    # ---- 活动门禁（新增）----
+    # 人工在审批/中断断点写下并被放行的约束，一旦生效就**跨版保留**在这里。
+    #
+    # 为什么不复用 ``human_comment``：那个字段是"这一轮的审批备注"，归因修订
+    # 必须清空它（陈旧备注会干扰下一版计划的措辞）。但人工写下的约束往往
+    # 跨多版都成立（实测里 6 条收紧意见被一次清空后再没出现在任何提示词里）。
+    # 两个需求互相冲突，所以拆成两个字段：``human_comment`` 仍按轮清空，
+    # ``active_gates`` 只增不减，归因重规划时显式回显，不静默清空。
+    active_gates: str
+    # ---- 门禁条目级操作的回显（新增，均有缺省语义）----
+    # 审批载荷可以按条目撤销/追加门禁（``gate_action``），也可以整体确认清空。
+    # 这些字段只描述"上一次门禁操作做了什么"，供控制面与人工核对；不参与路由。
+    # 单独留字段而不只写进 ``active_gates``：撤销失败时那张"现存清单"必须能被
+    # 看到，否则调用方只能自己从整块文本里反推，反推错了就成了静默撤销失败。
+    gate_action: str
+    gate_added: list[str]
+    removed_gates: list[str]
+    unmatched_gates: list[str]
+    remaining_gates: list[str]
+    gate_cleared: bool
+    gate_miss: bool
+    gate_feedback: str
+    # ---- 落盘前结构预检的结论码（新增）----
+    # 取 ``preflight`` 模块的 ``CODE_*``；空串表示本轮没被预检拦下。
+    preflight_code: str
+    # 连续被**同一个**结构错误码拦下的轮次。同一错误码连续多轮没新产出时，
+    # 再送回修复节点也只是原地重写同样的目录结构——那属于结构缺陷，不是
+    # 代码缺陷，模型的 ``gpt_refine`` 修不了，必须尽早交人工。
+    preflight_stall: int
+    # ---- 跨错误码的全局防空转（新增）----
+    # 连续多少轮结构预检失败（**不分错误码**）。``preflight_stall`` 只数"同一个码
+    # 连了几轮"，而实测里最常见的空转是**换个码原地转**：``flat_package`` →
+    # ``missing_module`` → ``flat_package``，每轮换一个码，按码计数每次都归零，
+    # 于是永远够不到阈值。这里另外记一条不分码的连续计数。
+    preflight_fail_streak: int
+    # 上一轮阻断时的**错误码集合**与**产出文件集合**，作为本轮的比对基线。
+    # 两个集合逐轮递进更新（不是和首轮比）：只要码集合在缩小、或文件集合在变，
+    # 就说明模型确实在改东西，不该判成空转。
+    last_preflight_codes: list[str]
+    last_artifact_files: list[str]
+    # 全局兜底触发时写给人工的完整说明（含错误码集合、未变化的文件集合、活动门禁
+    # 原文与建议方向）。早退分支不再有模型输出，人只能靠这段文字接手，所以整段
+    # 落状态而不是只留一句原因码。
+    global_stall_reason: str
+    # 控制面 ``/stop`` 写入的终止原因，仅用于回显与审计，不参与任何路由判断。
+    stop_reason: str
+
+
+# ---------------------------------------------------------------- 活动门禁
+
+# 人工写下的约束在这里逐行累积。用换行分行的纯文本而不是列表，是为了让它
+# 直接进提示词，不必再做序列化；追加时保持原顺序，读起来就是一份时间线。
+#
+# 但纯文本只在**读**的时候方便。一旦要在多版之间做条目级撤销（"撤掉包层级那条，
+# 其它保留"），纯文本就没有可寻址的标识：按行号撤销，上一版多追加一行就全错位；
+# 按整行比对撤销，措辞改一个字就撤不掉。所以这里给每条门禁一个**可选**稳定键，
+# 写在行首 ``[gate:<id>]``；键可以对齐 A 侧 ``tests/test_gates.py`` 里 ``gate2.1``
+# / ``gate3.4`` 这类既有验收编号。不带键的老数据原样保留，走归一化文本匹配与
+# "唯一子串"回退。
+_GATE_PREFIX = "- "
+
+# 行首稳定键。键字符集刻意收窄到 ASCII 字母数字与 ``-_.:/@``：正文里的方括号
+# （例如"``[必填]`` 字段"）不该被误认成键。
+_GATE_KEY_RE = re.compile(
+    r"^\[\s*(?:gate\s*[:：/]?\s*)?([A-Za-z0-9][A-Za-z0-9._:/@-]*)\s*\]",
+    re.IGNORECASE,
+)
+
+# 不带方括号的显式键写法：``gate:xxx`` / ``gate/xxx``（键后面可以继续跟正文）。
+# 只认带 ``gate`` 前缀的裸写法，否则一条恰好只有一个英文单词的门禁会被误当成键。
+_GATE_BARE_KEY_RE = re.compile(
+    r"^gate\s*[:：/]\s*([A-Za-z0-9][A-Za-z0-9._:/@-]*)(?:\s+(.*))?$",
+    re.IGNORECASE,
+)
+
+# 行首序号：``1.`` / ``1)`` / ``1、`` / ``(1)`` / ``（1）``
+_GATE_ENUM_RE = re.compile(r"^[\(（]?\d{1,2}[\.\)、）]\s*")
+
+# 全角标点统一成半角再比对：同一个意思不该因为用了"。"还是"."被判成两条。
+_GATE_PUNCT = str.maketrans({
+    "，": ",", "。": ".", "；": ";", "：": ":", "！": "!", "？": "?",
+    "（": "(", "）": ")", "、": ",", "／": "/", "\u3000": " ",
+})
+
+# 只剥与语义无关的引导词。``必须`` / ``不得`` 这类**承载约束方向**的词绝不能剥：
+# 剥了会把"必须支持 3.13"与"不得支持 3.13"归一成同一条，那比匹配失败更危险。
+_GATE_LEADINS = ("注意", "另外", "补充", "再者", "加一条", "再加一条")
+
+_GATE_BULLETS = ("-", "*", "·", "•")
+
+
+class GateEntry(NamedTuple):
+    """一条活动门禁。
+
+    ``key`` 是**原文写法**的稳定键（空串表示没有键、只能按文本匹配）；
+    ``body`` 是去掉列表前缀与稳定键之后的正文，渲染回文本时原样使用。
+
+    键刻意保留原样而不在这里归一：归一后的形式用于**匹配**，写回时若拿归一值
+    渲染，人写的 ``gate2.1`` 会变成 ``gate2-1``——那就是在改写人工的文本。
+    """
+
+    key: str
+    body: str
+
+
+def _gate_key_id(entry: GateEntry) -> str:
+    """匹配用的键身份（归一化）；没有键时返回空串。"""
+    return _normalize_gate_key(entry.key) if entry.key else ""
+
+
+def _strip_gate_bullet(text: str) -> str:
+    """去掉行首的列表符号与空白，保留正文。"""
+    out = str(text or "").strip()
+    while out[:1] and out[0] in _GATE_BULLETS:
+        out = out[1:].lstrip()
+    return out
+
+
+def _normalize_gate_key(value: str) -> str:
+    """稳定键归一：大小写与 ``_``/``.``/``:``/``/``/空格一律折成 ``-``。
+
+    这样 A 侧写 ``gate2.1``、测试函数名写 ``gate2_1``、人工写 ``gate2-1`` 指向
+    同一条门禁，不必要求三处写法逐字一致。
+    """
+    text = _strip_gate_bullet(str(value or "")).strip("[]").strip()
+    text = unicodedata.normalize("NFKC", text).lower().replace("_", "-").replace(".", "-")
+    text = text.replace(" ", "-").replace(":", "-").replace("/", "-")
+    return re.sub(r"-{2,}", "-", text).strip("-")
+
+
+def _parse_gate_line(line: str) -> GateEntry:
+    """把一行门禁解析成 (稳定键, 正文)；两者都空表示这一行没有内容。"""
+    text = _strip_gate_bullet(line)
+    match = _GATE_KEY_RE.match(text)
+    if match:
+        return GateEntry(match.group(1), text[match.end():].strip())
+    match = _GATE_BARE_KEY_RE.match(text)
+    if match:
+        return GateEntry(match.group(1), (match.group(2) or "").strip())
+    return GateEntry("", text)
+
+
+def _normalize_gate_text(value: str) -> str:
+    """门禁正文归一，供"措辞微调后仍能匹配"使用。
+
+    只做不改变语义的归一：去列表前缀、去序号、全角转半角、去全部空白、去末尾
+    标点、去无信息的引导词。不做同义词替换——无法验证的等价关系一律不猜。
+    """
+    text = _strip_gate_bullet(value)
+    match = _GATE_KEY_RE.match(text)
+    if match:
+        text = text[match.end():]
+    # NFKC 把全角数字/字母/标点折成半角（"３.13" 与 "3.13" 归一后才相等）；
+    # 下面的 _GATE_PUNCT 再补 NFKC 不处理的几个中文标点。
+    text = unicodedata.normalize("NFKC", text)
+    text = _GATE_ENUM_RE.sub("", text.strip()).strip()
+    text = text.translate(_GATE_PUNCT)
+    text = re.sub(r"\s+", "", text)
+    text = text.strip(",;:.")
+    for lead in _GATE_LEADINS:
+        if text.startswith(lead):
+            text = text[len(lead):].lstrip(":,;")
+            break
+    return text.lower()
+
+
+def _gate_identity(entry: GateEntry) -> str:
+    """去重身份：有键按归一化键，没键按归一化正文。"""
+    key_id = _gate_key_id(entry)
+    if key_id:
+        return f"key:{key_id}"
+    return f"text:{_normalize_gate_text(entry.body)}"
+
+
+def _render_gate(entry: GateEntry) -> str:
+    """把一条门禁渲染回文本行（键保留人工的原写法）。"""
+    body = entry.body.strip()
+    if entry.key:
+        return f"{_GATE_PREFIX}[gate:{entry.key}] {body}".rstrip()
+    return f"{_GATE_PREFIX}{body}" if body else ""
+
+
+def _parse_active_gates(text: str) -> list[GateEntry]:
+    """解析整块门禁文本，按身份去重并保持原顺序（读起来就是一份时间线）。"""
+    entries: list[GateEntry] = []
+    seen: set[str] = set()
+    for raw in str(text or "").splitlines():
+        entry = _parse_gate_line(raw)
+        if not entry.key and not entry.body:
+            continue
+        ident = _gate_identity(entry)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        entries.append(entry)
+    return entries
+
+
+def _format_active_gates(entries: Sequence[GateEntry]) -> str:
+    """把门禁条目渲染回整块文本，跳过空行。"""
+    return "\n".join(line for line in (_render_gate(entry) for entry in entries) if line)
+
+
+def _merge_active_gates(existing: str, incoming: str) -> str:
+    """把新写的约束并入活动门禁，**只增不减**。
+
+    去重按身份：同一句约束被人工重复写两次时，第二次不再占一行（提示词里重复
+    的约束会稀释真正新增的那条）。
+    """
+    entries = _parse_active_gates(existing)
+    seen = {_gate_identity(entry) for entry in entries}
+    for raw in str(incoming or "").splitlines():
+        entry = _parse_gate_line(raw)
+        if not entry.key and not entry.body:
+            continue
+        ident = _gate_identity(entry)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        entries.append(entry)
+    return _format_active_gates(entries)
+
+
+def _match_gate_indices(entries: Sequence[GateEntry], target: str) -> list[int]:
+    """在现有门禁里定位一个撤销目标，返回命中下标（空表示没命中）。
+
+    三级顺序，逐级放宽但**越往下越严格**：
+
+    1. 稳定键精确匹配：最可靠，措辞随便改都能撤掉；
+    2. 归一化正文完全相等：兼容没有键的老数据；
+    3. 唯一子串回退：只在目标作为子串**恰好命中一条**时生效。命中多条时不猜，
+       按"未命中"处理并把现存清单交回调用方——删错了比删不掉危险得多。
+    """
+    probe = _parse_gate_line(target)
+    probe_key = _gate_key_id(probe)
+    if probe_key:
+        hits = [
+            i for i, entry in enumerate(entries)
+            if _gate_key_id(entry) == probe_key
+        ]
+        if hits:
+            return hits
+    wanted = _normalize_gate_text(probe.body or target)
+    if not wanted:
+        return []
+    hits = [
+        i for i, entry in enumerate(entries)
+        if _normalize_gate_text(entry.body) == wanted
+    ]
+    if hits:
+        return hits
+    if len(wanted) < 4:
+        return []
+    hits = [
+        i for i, entry in enumerate(entries)
+        if wanted in _normalize_gate_text(entry.body)
+    ]
+    return hits if len(hits) == 1 else []
+
+
+GATE_ACTIONS: tuple[str, ...] = ("add", "remove", "clear")
+
+
+def _normalize_gate_action(raw) -> str:
+    """门禁动作归一；缺省与未知值一律按 ``add``，绝不默认清空。"""
+    text = str(raw or "").strip().lower()
+    return text if text in GATE_ACTIONS else "add"
+
+
+def _gate_payload(decision) -> dict:
+    """从审批/升级载荷里取出与门禁有关的字段（缺失时给保守默认值）。"""
+    if not isinstance(decision, dict):
+        return {
+            "gate_action": "add",
+            "new_gates": "",
+            "remove_gates": "",
+            "confirm_clear": False,
+        }
+
+    def _lines(value) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, (list, tuple)):
+            return "\n".join(str(item) for item in value if str(item).strip())
+        return str(value)
+
+    return {
+        "gate_action": str(decision.get("gate_action") or "add").strip(),
+        "new_gates": _lines(decision.get("new_gates")),
+        "remove_gates": _lines(decision.get("remove_gates")),
+        "confirm_clear": bool(decision.get("confirm_clear")),
+    }
+
+
+def _gate_state_fields(result: dict) -> dict:
+    """把门禁操作结果铺成状态增量（字段名与 ``CollaborationState`` 一致）。"""
+    return {
+        "gate_action": result["gate_action"],
+        "gate_added": result["gate_added"],
+        "removed_gates": result["removed_gates"],
+        "unmatched_gates": result["unmatched_gates"],
+        "remaining_gates": result["remaining_gates"],
+        "gate_cleared": result["gate_cleared"],
+        "gate_miss": result["gate_miss"],
+        "gate_feedback": result["gate_feedback"],
+    }
+
+
+def _gate_input_lines(value) -> list[str]:
+    """门禁输入统一成"逐行文本"：既接受换行字符串，也接受列表。"""
+    if not value:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return [line.strip() for line in str(value).splitlines() if line.strip()]
+
+
+def apply_gate_changes(
+    existing: str,
+    *,
+    gate_action: str = "add",
+    new_gates: str = "",
+    remove_gates: str = "",
+    confirm_clear: bool = False,
+    promote: str = "",
+) -> dict:
+    """按 ``gate_action`` 改活动门禁，并把"撤掉了什么、没撤掉什么"如实回显。
+
+    ``promote`` 是"放行时人工写下的约束"：approve 把它升级成跨版硬约束，改计划
+    时它只是本轮指令。是否传入由调用方按动作决定，这里只负责并入。
+
+    三条硬约束：
+
+    - ``add`` 只增不减，永远不清空（默认动作）；
+    - ``clear`` 必须 ``confirm_clear=True`` 才生效，否则原样保留并说明原因；
+    - ``remove`` 有未命中项时**不静默**：既不改动没命中的部分，也把未命中目标与
+      当前生效清单一起回显，避免调用方以为"全撤掉了"。
+    """
+    action = _normalize_gate_action(gate_action)
+    # 列表输入必须先摊成逐行文本：``str(["a"])`` 会得到带方括号和引号的 repr，
+    # 那样目标永远匹配不上，撤销就会静默变成"全部未命中"。
+    new_gates = "\n".join(_gate_input_lines(new_gates))
+    remove_gates = "\n".join(_gate_input_lines(remove_gates))
+    entries = _parse_active_gates(existing)
+    removed: list[GateEntry] = []
+    unmatched: list[str] = []
+    notes: list[str] = []
+
+    requested_action = str(gate_action or "").strip().lower()
+    if requested_action and requested_action not in GATE_ACTIONS:
+        notes.append(f"未知的 gate_action={requested_action!r}，已按 add（只增不减）处理")
+
+    cleared = False
+    if action == "clear":
+        if not confirm_clear:
+            notes.append(
+                "gate_action=clear 需要同时给出 confirm_clear=true 才生效；"
+                "本次未清空任何门禁"
+            )
+        elif not entries:
+            notes.append("gate_action=clear：当前没有活动门禁，无需清空")
+        else:
+            removed = list(entries)
+            entries = []
+            cleared = True
+            notes.append(f"已按确认清空 {len(removed)} 条活动门禁")
+    elif action == "remove":
+        targets = [line for line in remove_gates.splitlines() if line.strip()]
+        if not targets:
+            notes.append("gate_action=remove 但没有给出 remove_gates；门禁保持不变")
+        drop: set[int] = set()
+        for target in targets:
+            hits = _match_gate_indices(entries, target)
+            if not hits:
+                unmatched.append(target.strip())
+                continue
+            drop.update(hits)
+        if drop:
+            removed = [entry for index, entry in enumerate(entries) if index in drop]
+            entries = [entry for index, entry in enumerate(entries) if index not in drop]
+
+    additions = [chunk for chunk in (new_gates, promote) if str(chunk or "").strip()]
+    added: list[GateEntry] = []
+    if additions:
+        before = {_gate_identity(entry) for entry in entries}
+        merged = _merge_active_gates(_format_active_gates(entries), "\n".join(additions))
+        entries = _parse_active_gates(merged)
+        added = [entry for entry in entries if _gate_identity(entry) not in before]
+
+    lines: list[str] = []
+    if added:
+        lines.append("新增门禁：" + "；".join(_render_gate(entry) for entry in added))
+    if removed:
+        lines.append("已撤销门禁：" + "；".join(_render_gate(entry) for entry in removed))
+    if unmatched:
+        lines.append("以下撤销目标未命中任何现有门禁（未做任何删除）：" + "；".join(unmatched))
+    if unmatched or notes:
+        remaining = _format_active_gates(entries)
+        lines.append(
+            f"当前仍然生效的门禁（{len(entries)} 条）：\n{remaining}"
+            if remaining
+            else "当前没有活动门禁"
+        )
+    lines.extend(notes)
+    if not lines:
+        # 什么都没动就不写叙事：这句话会跟着状态走进每一轮提示词与每个响应，
+        # 变成一句永远重复又永远正确的噪声。
+        return {
+            "active_gates": _format_active_gates(entries),
+            "gate_action": action,
+            "gate_added": [],
+            "removed_gates": [],
+            "unmatched_gates": [],
+            "remaining_gates": [],
+            "gate_cleared": False,
+            "gate_miss": False,
+            "gate_feedback": "",
+            "gate_touched": False,
+        }
+
+    return {
+        "active_gates": _format_active_gates(entries),
+        "gate_action": action,
+        "gate_added": [_render_gate(entry) for entry in added],
+        "removed_gates": [_render_gate(entry) for entry in removed],
+        "unmatched_gates": list(unmatched),
+        "remaining_gates": [_render_gate(entry) for entry in entries],
+        "gate_cleared": cleared,
+        "gate_miss": bool(unmatched),
+        "gate_feedback": "\n".join(lines),
+        "gate_touched": bool(additions) or action != "add" or bool(unmatched),
+    }
+
+
+def _gates_note(state: CollaborationState) -> str:
+    """把活动门禁渲染成提示词片段；没有门禁时返回空串。"""
+    gates = str(state.get("active_gates") or "").strip()
+    if not gates:
+        return ""
+    return (
+        "\n\n【活动门禁（人工已批准并持续生效，必须全部满足）】\n"
+        f"{gates}\n"
+        "这些约束来自此前的人工审批，跨版本保留；修改方案时不得违反或遗漏，"
+        "如与本次修订要求冲突，必须在 revision_notes 里明确指出冲突点。"
+    )
 
 
 def _safe_stream_writer():
@@ -179,6 +643,55 @@ def _common_kwargs(role: str, conf: dict) -> dict:
     return kwargs
 
 
+# 单次 HTTP 请求的超时与重试预算。
+#
+# 为什么必须显式给：三个客户端库在未传参时的默认值不是"短超时"，而是把
+# 超时交给底层 OpenAI SDK —— 实测 ``openai.DEFAULT_TIMEOUT`` 的 read 是
+# 600 秒、``DEFAULT_MAX_RETRIES`` 是 2，也就是一次卡住的读最长可以挂
+# 30 分钟才抛错。这直接解释了现象：上游一次不返回，调用方（插件的 HTTP
+# 请求）先放弃并报 "fetch failed"，而服务端那个节点还挂在原地，线程就停在
+# 节点边界上，既没产出也没报错。
+#
+# 取值依据：正常一轮规划/审核实测在十几秒到一两分钟内返回，120 秒足够容纳
+# 长正文输出；重试只要 1 次，避免"已超时"的请求再叠乘出数分钟阻塞。
+# 两者都可在 config.yaml 的 ``models.<role>`` 下用 ``request_timeout`` /
+# ``max_retries`` 覆盖（例如某角色确需更长输出时单独放宽）。
+DEFAULT_REQUEST_TIMEOUT = 120.0
+DEFAULT_MAX_RETRIES = 1
+
+
+def _transport_kwargs(conf: dict) -> dict:
+    """超时/重试参数，按 ``request_timeout`` → ``timeout`` 的顺序取值。
+
+    ``request_timeout`` 是 langchain 三个客户端共同认识的字段名，所以统一
+    用它；``timeout`` 作为别名只为照顾直觉写法。非法值（非数字、<=0）直接
+    忽略并回落默认值，不因为配置写错就把超时变成"无限"。
+    """
+    kwargs: dict = {}
+    raw_timeout = conf.get("request_timeout", conf.get("timeout", None))
+    if raw_timeout is not None:
+        try:
+            value = float(raw_timeout)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            kwargs["request_timeout"] = value
+    if "request_timeout" not in kwargs:
+        kwargs["request_timeout"] = DEFAULT_REQUEST_TIMEOUT
+
+    raw_retries = conf.get("max_retries", None)
+    retries = None
+    if raw_retries is not None:
+        try:
+            candidate = int(raw_retries)
+        except (TypeError, ValueError):
+            candidate = -1
+        if candidate >= 0:
+            retries = candidate
+    kwargs["max_retries"] = DEFAULT_MAX_RETRIES if retries is None else retries
+    return kwargs
+
+
 def _extra_body(conf: dict) -> dict:
     """合并配置里的 ``extra_body``，并按需关闭思考模式 / 压缩思考量。
 
@@ -205,9 +718,14 @@ def _extra_body(conf: dict) -> dict:
 
 def _make_google(role: str, conf: dict):
     kwargs = _common_kwargs(role, conf)
+    transport = _transport_kwargs(conf)
+    # ChatGoogleGenerativeAI 的字段名是 ``timeout``（不是 ``request_timeout``），
+    # 与下面两个 OpenAI 兼容客户端不同，所以这里做一次改名。
     return ChatGoogleGenerativeAI(
         **kwargs,
         google_api_key=_api_key(role, conf),
+        timeout=transport["request_timeout"],
+        max_retries=transport["max_retries"],
         **({"base_url": conf["base_url"]} if conf.get("base_url") else {}),
     )
 
@@ -221,6 +739,7 @@ def _make_openai_compatible(role: str, conf: dict):
         api_key=_api_key(role, conf),
         **({"base_url": conf["base_url"]} if conf.get("base_url") else {}),
         **({"extra_body": extra} if extra else {}),
+        **_transport_kwargs(conf),
     )
 
 
@@ -232,6 +751,7 @@ def _make_deepseek(role: str, conf: dict):
         api_key=_api_key(role, conf),
         **({"api_base": conf["base_url"]} if conf.get("base_url") else {}),
         **({"extra_body": extra} if extra else {}),
+        **_transport_kwargs(conf),
     )
 
 
@@ -252,7 +772,37 @@ def _build_role(role: str, cfg: dict):
             f"角色 {role} 的 provider={provider!r} 不受支持，"
             f"可选：{', '.join(sorted(PROVIDER_BUILDERS))}"
         )
-    return builder(role, conf)
+    model = builder(role, conf)
+    _stamp_attribution(model, role, conf)
+    return model
+
+
+def _stamp_attribution(model, role: str, conf: dict) -> None:
+    """把"这次调用究竟发往哪里"记在模型实例上。
+
+    为什么绑实例而不是维护一张模块级 role→host 表：同一角色可以被重建成不同
+    实例（换 provider、并行实例、回退重建），表里的 host 无法证明它属于本次真正
+    执行的那个实例；而用量采集点在 ``invoke_structured`` 里只能拿到 ``model``
+    对象本身。所以归属必须跟着实例走。
+
+    取不到 host 时留空（而不是猜一个）：采集点据此判为"归属不明"并放弃上报，
+    宁可不记，也不能把非 ModelGo 的调用按 ModelGo 的价目表报价。
+    """
+    host = ""
+    base_url = conf.get("base_url")
+    if isinstance(base_url, str) and base_url:
+        try:
+            host = urlparse(base_url).hostname or ""
+        except ValueError:
+            host = ""
+    try:
+        setattr(model, "_dslg_role", role)
+        setattr(model, "_dslg_host", host)
+        setattr(model, "_dslg_model", str(conf.get("name") or ""))
+    except (AttributeError, TypeError):
+        # 少数客户端用 __slots__ 拒绝挂属性。此时不冒险绕过（比如塞进
+        # model_kwargs 会改变请求体），只是不上报——静默降级优先于改坏请求。
+        pass
 
 
 MODEL_BUILDERS = {
@@ -301,6 +851,20 @@ def _build_messages(system_prompt: str, user_prompt: str) -> list:
         msgs.append(SystemMessage(content=system_prompt.strip()))
     msgs.append(HumanMessage(content=user_prompt.strip()))
     return msgs
+
+
+def _repair_attempts_of(prompt_cfg: dict | None) -> int:
+    """读节点的 ``repair_attempts``（格式重问次数），缺省 0 表示不重问。
+
+    放在 prompt_cfg 里而不是 workflow 块：它只影响"这个节点的输出格式要不要再要
+    一次"，跟全局轮次预算无关，混进 workflow 会让人误以为它会改流程走向。
+    """
+    if not isinstance(prompt_cfg, dict):
+        return 0
+    raw = prompt_cfg.get("repair_attempts", 0)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return max(0, raw)
 
 
 def _get_current_errors(state: CollaborationState) -> str:
@@ -545,6 +1109,216 @@ def _expected_acceptance_files(brief: str) -> list[str]:
     return names
 
 
+def _preflight_stall_update(state: CollaborationState, code: str) -> int:
+    """推进"同一结构错误码连续多少轮"的计数。
+
+    只有**同一个** ``CODE_*`` 连续出现才累加：换了一个结构错误说明模型确实
+    动了产物结构（哪怕还是不对），不能算原地空转。空码（本轮通过预检）
+    直接清零，避免旧的停滞记录影响下一次执行。
+    """
+    if not code:
+        return 0
+    previous_code = str(state.get("preflight_code") or "")
+    previous_stall = int(state.get("preflight_stall", 0) or 0)
+    if previous_code and previous_code == code and previous_stall > 0:
+        return previous_stall + 1
+    return 1
+
+
+def _preflight_gate(state: CollaborationState, stall_limit: int) -> dict | None:
+    """结构预检失败时的硬校验：把"结构缺陷"从"代码缺陷"里摘出来。
+
+    为什么必须在这里拦：``flat`` 落盘模式下 ``plan_files`` 会把 ``pkg/mod.py``
+    压平成 ``mod.py``（只保留最后一段），于是"缺 ``__init__.py``"
+    或"包目录被拍平"这类问题在沙箱里表现为 ``ModuleNotFoundError`` ——
+    一个**看起来像代码问题**的报错。模型会一直以为是导入写错了，改 import、
+    改名字、再试一遍，``gpt_refine`` → ``deepseek_fix`` 就这么原地打转。
+
+    预检用的是落盘前的原始路径声明，能直接指出"这是结构问题"；
+    连续 ``stall_limit`` 轮被同一个错误码拦下时直接交人工——结构缺陷改不动就是改不动，
+    再多烧几轮模型调用也不会自己变对。
+
+    注意 ``package_tree`` 模式不产生 ``flat_package`` 码（见 ``preflight`` 模块
+    说明）：那边按声明路径真实建目录，包内 import 本就能跑通，预检不会再拦。
+    """
+    code = str((state.get("sandbox_meta") or {}).get("preflight_code") or "").strip()
+    if not code:
+        return None
+    stall = _preflight_stall_update(state, code)
+    summary = str((state.get("sandbox_meta") or {}).get("preflight_summary") or "").strip()
+    exhausted = stall_limit > 0 and stall >= stall_limit
+    return {
+        "code": code,
+        "stall": stall,
+        "exhausted": exhausted,
+        "summary": summary or f"结构预检未通过（{code}）",
+    }
+
+
+# 产出文件集合的比对口径：先规范化（统一分隔符、去掉 ``./`` 前缀），再剔除
+# 缓存与临时残件。为什么要剔：``.pytest_cache`` / ``__pycache__`` 由解释器
+# 自己写，跟模型这轮改了什么毫无关系；把它们算进集合会让"文件集合有变化"这个
+# 判据永远为真（缓存文件名带哈希），全局兜底就再也触发不了。
+_CACHE_SEGMENTS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+_CACHE_SUFFIXES = (".pyc", ".pyo")
+_TEMP_PREFIXES = (".tmp", "tmp_probe", "~")
+
+
+def _normalize_set(names) -> list[str]:
+    """把文件名列表规范成"可稳定比对"的集合（排序后的列表）。
+
+    只保留规范化相对路径：统一 ``\\`` 为 ``/``、去掉前导 ``./``、丢掉空段。
+    缓存目录/字节码文件/临时探针残件一律排除（见 ``_CACHE_SEGMENTS``）。
+    """
+    out: set[str] = set()
+    for raw in names or []:
+        text = str(raw).replace("\\", "/").strip()
+        while text.startswith("./"):
+            text = text[2:]
+        if not text:
+            continue
+        parts = [p for p in text.split("/") if p and p != "."]
+        if not parts:
+            continue
+        if any(part in _CACHE_SEGMENTS for part in parts):
+            continue
+        if text.endswith(_CACHE_SUFFIXES):
+            continue
+        base = parts[-1]
+        if base.startswith(_TEMP_PREFIXES):
+            continue
+        out.add("/".join(parts))
+    return sorted(out)
+
+
+def _normalize_codes(codes) -> list[str]:
+    """把错误码集合规范成"可稳定比对"的排序列表（去重、去空、去空白）。"""
+    out: set[str] = set()
+    for raw in codes or []:
+        text = str(raw).strip()
+        if text:
+            out.add(text)
+    return sorted(out)
+
+
+def _preflight_codes_of(state: CollaborationState) -> list[str]:
+    """本轮预检报出的**全部**阻断错误码（来自 ``sandbox_meta``）。
+
+    与 ``_preflight_gate`` 只取"主码"不同：全局防空转看的是"错误码集合有没有
+    缩小"，所以要把同一轮里的所有码都收进来，而不是只看第一个。
+
+    只收 ``BLOCKING_CODES`` 里的码：``no_python``（纯文本产物）与 ``ok`` 都不拦
+    落盘，把它们算进"失败码集合"会让纯文本任务被误判成结构空转。
+    """
+    meta = state.get("sandbox_meta") or {}
+    codes = meta.get("preflight_codes")
+    raw = list(codes) if isinstance(codes, list) and codes else []
+    if not raw:
+        primary = str(meta.get("preflight_code") or "").strip()
+        raw = [primary] if primary else []
+    return _normalize_codes(code for code in raw if code in BLOCKING_CODES)
+
+
+def _artifact_files_of(state: CollaborationState) -> list[str]:
+    """本轮产物的规范化文件集合（剔除缓存/临时残件）。
+
+    预检阻断时沙箱没落盘，``files`` 为空，此时改用预检自己算出的文件清单
+    （``sandbox_meta.preflight_files``）；两者都没有才算"无产出"。
+    """
+    meta = state.get("sandbox_meta") or {}
+    names = meta.get("files") or meta.get("preflight_files") or []
+    return _normalize_set(names)
+
+
+def _preflight_global_stall(
+    state: CollaborationState, limit: int, codes: list[str], files: list[str]
+) -> dict:
+    """跨错误码的全局防空转判定（纯函数，不改状态）。
+
+    双条件收敛判据，两条同时满足才触发：
+
+    1. **错误码集合没有缩小**：``not (set(codes) < set(prev_codes))``。
+       真子集意味着这轮的病种变少了，属于有效收敛，继续修有意义；
+       相等或只是换了个码（互不包含）都算"没缩小"。
+    2. **产出文件集合没有变化**：``files == prev_files``。
+       文件变了说明模型在调整产物结构，哪怕还是错，也不该判死。
+
+    另外要求连续失败轮数 ``>= limit``。三条都不满足就直接放行。
+
+    为什么必须和"按码计数"并存：按码计数管的是"同一个缺陷反复撞"，
+    这里管的是"换个缺陷接着撞"。实测里后者更常见，且完全瞒过按码计数。
+    """
+    streak = int(state.get("preflight_fail_streak", 0) or 0) + 1
+    prev_codes = _normalize_codes(state.get("last_preflight_codes") or [])
+    prev_files = _normalize_set(state.get("last_artifact_files") or [])
+    curr_codes = _normalize_codes(codes)
+    curr_files = _normalize_set(files)
+
+    reached = limit > 0 and streak >= limit
+    narrowed = set(curr_codes) < set(prev_codes) if prev_codes else False
+    files_same = curr_files == prev_files
+    triggered = bool(reached and not narrowed and files_same)
+
+    return {
+        "triggered": triggered,
+        "streak": streak,
+        "limit": limit,
+        "codes": curr_codes,
+        "files": curr_files,
+        "narrowed": narrowed,
+        "files_changed": not files_same,
+    }
+
+
+def _global_stall_feedback(stall: dict, gates: str) -> str:
+    """把全局兜底的判定写成给人工看的说明。
+
+    刻意逐项列出"连续轮数 / 错误码集合 / 未变化的文件集合 / 建议方向"：
+    触发早退时不再有模型输出，人工就是靠这段文字接手后续工作的，信息少了
+    等于把问题原样扔回去。活动门禁有就附上，让接手的人知道哪些约束不能碰。
+    """
+    codes = "、".join(stall["codes"]) or "（无）"
+    files = "、".join(stall["files"][:8]) or "（无）"
+    more = f" 等 {len(stall['files'])} 个" if len(stall["files"]) > 8 else ""
+    parts = [
+        f"触发全局防空转兜底：连续 {stall['streak']} 轮结构预检阻断（阈值 {stall['limit']}），"
+        "且错误码集合未缩小、产出文件集合未变化——继续发模型调用只会原地重写同一批文件。",
+        f"当前错误码集合：{codes}",
+        f"未变化的产出文件集合：{files}{more}",
+    ]
+    if stall["narrowed"]:
+        parts.append("（注意：本轮错误码集合其实是上一轮的真子集，已按有效收敛放行。）")
+    if gates.strip():
+        parts.append(
+            f"既有活动门禁（{len(gates.strip().splitlines())} 条，本次保留不清理）：\n{gates.strip()}"
+        )
+    parts.append(
+        "建议人工：核对目标仓库的真实包层级与落盘模式（flat 会压平目录，"
+        "需要保留子包时切 package_tree），把目录结构与 `__init__.py` 定下来后再重新出方案。"
+    )
+    return "\n".join(parts)
+
+
+def _preflight_feedback(gate: dict) -> str:
+    """把预检结论写成给修复节点看的最小修改条件。"""
+    head = (
+        f"落盘前结构预检直接失败（错误码 {gate['code']}，已连续 {gate['stall']} 轮），"
+        f"沙箱没有执行任何测试：{gate['summary']}"
+    )
+    if gate["exhausted"]:
+        return (
+            f"{head}\n"
+            "同一结构缺陷已连续多轮无变化，继续让执行层重写不会产生新结果，"
+            "需要人工确认目录结构与包层级后重新出方案。"
+        )
+    return (
+        f"{head}\n"
+        "这不是代码逻辑问题：请按预检指出的结构问题修正产物的目录层级与 "
+        "`__init__.py`（把 `pkg/mod.py` 写成真实的包路径，不要依赖扁平化落盘），"
+        "再提交一次让预检通过。"
+    )
+
+
 def _sandbox_meta(result: Any) -> dict:
     """把一次沙箱结果压成可进状态的小字典（不含 stdout，日志另有去处）。"""
     return {
@@ -557,6 +1331,20 @@ def _sandbox_meta(result: Any) -> dict:
         "cleared": list(getattr(result, "cleared", []) or []),
         "collected_files": list(getattr(result, "collected_files", []) or []),
         "collect_error": str(getattr(result, "collect_error", "") or ""),
+        # 落盘前结构预检的结论码（``preflight.CODE_*``）：空串表示没被预检拦下。
+        # 复核节点据此判断"这轮是结构问题还是代码问题"，避免把结构缺陷
+        # 反复塞回修复回环。
+        "preflight_code": str(getattr(result, "preflight_code", "") or ""),
+        # 本轮**全部**阻断错误码。全局防空转的"码集合有没有缩小"判据要用它，
+        # 只拿主码比对会把"多码退化成单码"看成没缩小。
+        "preflight_codes": list(getattr(result, "preflight_codes", []) or []),
+        # 预检算出的落盘文件清单（阻断时 ``files`` 为空，这里是"本来要写什么"）。
+        # 全局兜底的"产出文件集合有没有变化"判据要用它。
+        "preflight_files": list(getattr(result, "preflight_files", []) or []),
+        # 预检的人读结论。复核节点把它写进给执行层的反馈里，让人看到的是
+        # "哪个包目录被压平了"而不是只剩一个错误码；缺失时那边会回落成
+        # "结构预检未通过（code）"，信息量差很多。
+        "preflight_summary": str(getattr(result, "preflight_summary", "") or ""),
     }
 
 
@@ -582,13 +1370,33 @@ def _acceptance_name(name: str) -> str:
     两头直接字符串相等，会把"明明收集到了"判成"没收集到"，复核因此恒判 FAIL ——
     这是个不可能收敛的死锁，不是模型的问题，所以在这里把两侧都归一成文件名。
 
-    只取最后一段是安全的：沙箱落盘时所有文件都平铺在同一个工作目录里
-    （``plan_files`` 已把 ``pkg/mod.py`` 压成 ``mod.py``），不存在同名不同目录。
+    归一成裸名本身有歧义（两个子包里各有一个 ``test_x.py`` 会撞成一个），所以
+    真正判定是否命中由 :func:`_acceptance_matches` 负责——它优先按带目录的
+    相对路径后缀比，只有在需求侧本来就是裸名时才退回裸名比较。
     """
     text = str(name or "").strip().replace("\\", "/")
     # 节点 id 可能带 ``::用例名``，先切掉再取文件名
     text = text.split("::", 1)[0].strip()
     return text.rsplit("/", 1)[-1]
+
+
+def _acceptance_matches(expected: str, collected: str) -> bool:
+    """判断"需求声明的验收文件"是否与"本轮收集到的某个文件"是同一个。
+
+    ``package_tree`` 落盘模式下同一个裸名可以出现在多个子包里，光比裸名会把
+    ``pkg_a/test_x.py`` 收集成功误当成 ``pkg_b/test_x.py`` 也到位了。所以：
+
+    * 需求侧带目录（``pkg_b/test_x.py``）：收集侧必须以该相对路径结尾才算命中；
+    * 需求侧是裸名（``test_x.py``）：沿用历史口径，比裸名即可——需求没指明
+      目录，后端无权替它挑一个子包。
+    """
+    want = str(expected or "").strip().replace("\\", "/").split("::", 1)[0].strip()
+    got = str(collected or "").strip().replace("\\", "/").split("::", 1)[0].strip()
+    if not want or not got:
+        return False
+    if "/" in want.strip("/"):
+        return got.rstrip("/").endswith("/" + want.strip("/"))
+    return _acceptance_name(got) == _acceptance_name(want)
 
 
 def _acceptance_gate(state: CollaborationState) -> dict | None:
@@ -620,10 +1428,11 @@ def _acceptance_gate(state: CollaborationState) -> dict | None:
             # 老结果没有收集信息时，退回用本轮写入的文件名判断
             collected = [str(name) for name in (meta.get("files") or [])]
 
-    # 两侧都归一成裸文件名再比：collected 可能是
+    # 两侧归一后再比：collected 可能是
     # ``.sandbox/<thread>/round-N/test_x.py``，expected 是 ``test_x.py``。
-    collected_names = {_acceptance_name(name) for name in collected if _acceptance_name(name)}
-    missing = [name for name in expected if _acceptance_name(name) not in collected_names]
+    # 需求侧带目录时按相对路径后缀比（package_tree 下不同子包可以有同名文件）。
+    collected_names = [str(name) for name in collected if str(name).strip()]
+    missing = [name for name in expected if not any(_acceptance_matches(name, got) for got in collected_names)]
     if not missing:
         return None
 
@@ -665,7 +1474,7 @@ def make_gemini_plan_node(
         "你是资深方案规划师，请拆解目标、核心路径、有序步骤、验收标准与风险点。",
     )
 
-    def gemini_plan(state: CollaborationState) -> dict:
+    def gemini_plan(state: CollaborationState, config: Optional[RunnableConfig] = None) -> dict:
         writer = _safe_stream_writer()
         last = state["messages"][-1]
         raw_requirement = getattr(last, "content", str(last))
@@ -722,6 +1531,9 @@ def make_gemini_plan_node(
                 f"【原始需求】\n{requirement}\n\n"
                 f"【最新一版计划（待修订）】\n{prev_plan.model_dump_json(indent=2)}\n\n"
                 f"【最近一次失败反馈】\n{digest}"
+                # 活动门禁必须在归因修订时显式回显：这一路径不经过人工审批，
+                # 只带"失败摘要"会让模型把此前已批准的门禁当成可以顺手改掉的东西。
+                f"{_gates_note(state)}"
             )
         elif plan_mode == "partial":
             review_text = prev_review.model_dump_json(indent=2) if prev_review else "无"
@@ -733,6 +1545,7 @@ def make_gemini_plan_node(
                 f"【原计划】\n{prev_plan.model_dump_json(indent=2)}\n\n"
                 f"【GPT 审核意见】\n{review_text}\n\n"
                 f"【人工修改意见】\n{human_comment or '无'}"
+                f"{_gates_note(state)}"
             )
         else:
             review_text = prev_review.model_dump_json(indent=2) if prev_review else "无"
@@ -743,9 +1556,12 @@ def make_gemini_plan_node(
                 f"【原计划参考】\n{prev_plan.model_dump_json(indent=2)}\n\n"
                 f"【GPT 审核意见】\n{review_text}\n\n"
                 f"【人工方向调整要求】\n{human_comment or '无'}"
+                f"{_gates_note(state)}"
             )
 
-        plan: Plan = invoke_structured(model, Plan, _build_messages(system_prompt, user_prompt))
+        plan: Plan = invoke_structured(
+            model, Plan, _build_messages(system_prompt, user_prompt), thread_id=_thread_id_of(state, config)
+        )
         plan.version = next_version
         writer({"stage": "gemini_plan", "summary": f"方案 v{plan.version}（{mode_label}）已生成"})
         out = {
@@ -790,6 +1606,18 @@ def make_gemini_plan_node(
             out["human_action"] = ""
             out["human_approved"] = False
             out["human_comment"] = ""
+            # 活动门禁跨版保留：这条路不经过人工审批，用户看不到"意见被清空"
+            # 这件事，所以这里把它显式回显到进度流里，避免静默改变约束。
+            kept_gates = str(state.get("active_gates") or "").strip()
+            if kept_gates:
+                writer({
+                    "stage": "gemini_plan",
+                    "summary": (
+                        f"归因修订保留 {len(kept_gates.splitlines())} 条活动门禁"
+                        f"（人工此前已批准，本次不清空）"
+                    ),
+                })
+                out["active_gates"] = kept_gates
         return out
 
     return gemini_plan
@@ -803,7 +1631,7 @@ def make_gpt_review_node(model, prompt_cfg: dict | None = None):
         "审核以下计划，评估整体方向与局部步骤，给出 approved、revision_scope 与问题列表。",
     )
 
-    def gpt_review(state: CollaborationState) -> dict:
+    def gpt_review(state: CollaborationState, config: Optional[RunnableConfig] = None) -> dict:
         writer = _safe_stream_writer()
         last = state["messages"][-1]
         requirement = getattr(last, "content", str(last))
@@ -815,17 +1643,49 @@ def make_gpt_review_node(model, prompt_cfg: dict | None = None):
             f"【原始需求】\n{requirement}\n\n"
             f"【待审计划（v{plan.version}）】\n{plan.model_dump_json(indent=2)}"
         )
-        review: Review = invoke_structured(model, Review, _build_messages(system_prompt, user_prompt))
+        review: Review = invoke_structured(
+            model, Review, _build_messages(system_prompt, user_prompt), thread_id=_thread_id_of(state, config)
+        )
         writer({
             "stage": "gpt_review",
             "summary": f"审核完成：approved={review.approved}，revision_scope={review.revision_scope}",
         })
-        return {"review": review}
+        # 审核刚落地，这版计划还没被任何人放行：approval_state 复位成 pending。
+        # 若上一版曾被人工放行过，不在这里复位就会把 approved 状态带到新版本上，
+        # 让下游误以为"这版也已经批过了"。
+        return {"review": review, "approval_state": "pending"}
 
     return gpt_review
 
 
 VALID_ACTIONS = ("approve", "revise_partial", "replan_full")
+
+# 审批断点上"终止交付"的独立动作。它不属于 ``VALID_ACTIONS``：那三个是
+# **改不改计划**的尺度，而 stop 是"不改了、到此为止"，语义上不是一个维度。
+# 混进去会让 ``_normalize_action`` 的兜底逻辑把它当普通取值循环一圈再丢掉。
+STOP_ACTION = "stop"
+
+
+def _requested_action(decision) -> str:
+    """从审批恢复载荷里取出**未归一化**的原始动作词。
+
+    ``_normalize_action`` 的职责是"把模糊输入收敛成三个合法动作之一"，任何
+    它不认识的词都会走 fallback（回退成 ``revise_partial`` 或 ``replan_full``）。
+    这个兜底对拼错的 approve 是合理的保守，但对 ``stop`` 是致命的：一个人明确
+    要求停下来的指令会被改写成"回去再改一版计划"，图于是继续烧模型调用。
+
+    所以终止判定必须发生在归一化**之前**，用原始词判断。返回值统一小写去空白，
+    空串表示载荷里没有动作词。
+    """
+    if isinstance(decision, dict):
+        for key in ("action", "decision"):
+            raw = decision.get(key)
+            if raw:
+                return str(raw).strip().lower()
+        if "approved" in decision:
+            return "approve" if decision.get("approved") else ""
+        return ""
+    return str(decision or "").strip().lower()
 
 
 def _normalize_action(raw, review) -> str:
@@ -873,14 +1733,61 @@ def human_approval_node(state: CollaborationState) -> dict:
     comment = ""
     requested_mode = ""
     if isinstance(decision, dict):
+        comment = decision.get("comment") or decision.get("notes", "") or ""
+        requested_mode = str(decision.get("plan_mode") or "").strip().lower()
+    raw_action = _requested_action(decision)
+    gate_payload = _gate_payload(decision)
+
+    # 终止必须在归一化之前判定：``_normalize_action`` 会把不认识的词兜底成
+    # revise_partial / replan_full，stop 走进去就变成"再改一版"。实测里人工
+    # 在审批断点要求终止，结果计划版本又加一、模型又被调了一轮。
+    #
+    # 这条分支只写终止语义，不碰计划本体：计划版本号、steps、review 全部原样
+    # 留在快照里（人工事后要看得见他停在哪一版），active_gates 也原样透传，
+    # 不因为停止而丢失已批准生效的约束。``human_action`` 留空是刻意的——它不是
+    # 三个合法动作中的任何一个，写成 stop 会让下游任何按枚举做判断的地方拿到
+    # 越界值；状态里的 ``force_stop`` + ``stop_reason`` 才是这条路的权威标记。
+    if raw_action == STOP_ACTION:
+        # 门禁变更先落地：人工可以"撤掉那条约束并且终止"，两种意图都是明确的，
+        # 不能因为先判 stop 就把门禁操作整段丢掉。这里不传 promote——终止不是
+        # 放行，本轮写的备注不该升级成跨版硬约束。
+        gate_result = apply_gate_changes(
+            state.get("active_gates", ""),
+            gate_action=gate_payload["gate_action"],
+            new_gates=gate_payload["new_gates"],
+            remove_gates=gate_payload["remove_gates"],
+            confirm_clear=gate_payload["confirm_clear"],
+        )
+        if gate_result["gate_touched"]:
+            writer(
+                {
+                    "stage": "human_approval",
+                    "summary": f"活动门禁变更：\n{gate_result['gate_feedback']}",
+                }
+            )
+        writer({"stage": "human_approval", "summary": "人工选择终止交付，本轮不再规划也不执行"})
+        out = {
+            "force_stop": True,
+            "stop_reason": "human_approval: 人工在审批断点选择终止",
+            "human_action": "",
+            "human_approved": False,
+            "human_comment": comment,
+            # 与 /stop 走同一条语义：这版计划既没被放行、也没有待执行的返工，
+            # 报成 revision_requested 会让控制台显示"等人改完再审"，而实际是
+            # 已经收尾了。approval_state 是描述当前阶段的字段，这里如实写 stopped。
+            "approval_state": "stopped",
+            "active_gates": gate_result["active_gates"],
+        }
+        out.update(_gate_state_fields(gate_result))
+        return out
+
+    if isinstance(decision, dict):
         if decision.get("action"):
             action = _normalize_action(decision["action"], review)
         elif "approved" in decision:
             action = "approve" if decision.get("approved") else _normalize_action(None, review)
         else:
             action = _normalize_action(None, review)
-        comment = decision.get("comment") or decision.get("notes", "") or ""
-        requested_mode = str(decision.get("plan_mode") or "").strip().lower()
     else:
         action = _normalize_action(decision, review)
 
@@ -890,7 +1797,29 @@ def human_approval_node(state: CollaborationState) -> dict:
     else:
         plan_mode = "partial" if action == "revise_partial" else "full"
 
-    return {
+    # 门禁步进先于路由计算：无论这次是放行、局部微调还是方向重构，人工在
+    # 同一次审批里给出的门禁变更都要落地，而不是被动作分支顺带吞掉。
+    #
+    # promote 只在 approve 时传入：放行意味着"这条约束从此生效"，于是它升级为
+    # 跨版门禁；要求改计划时那句意见只是本轮修改指令，进门禁会让一个还没被
+    # 执行的要求被后续每一版都当成硬约束复述一遍。
+    gate_result = apply_gate_changes(
+        state.get("active_gates", ""),
+        gate_action=gate_payload["gate_action"],
+        new_gates=gate_payload["new_gates"],
+        remove_gates=gate_payload["remove_gates"],
+        confirm_clear=gate_payload["confirm_clear"],
+        promote=comment if action == "approve" else "",
+    )
+    if gate_result["gate_touched"]:
+        writer(
+            {
+                "stage": "human_approval",
+                "summary": f"活动门禁变更：\n{gate_result['gate_feedback']}",
+            }
+        )
+
+    out = {
         "human_action": action,
         "human_approved": action == "approve",
         "human_comment": comment,
@@ -898,7 +1827,19 @@ def human_approval_node(state: CollaborationState) -> dict:
         # 人工参与过的计划标记来源为 user_revise：审批路由据此仍走"审核 + 审批"，
         # 避免上一轮归因回环残留的 attribution 标记让新计划绕过人工卡点。
         "plan_origin": "user_revise",
+        # 描述"当前阶段"而非"审核历史"：放行后 review.approved 仍可能是 False
+        # （那是 GPT 当时的意见，不篡改），这个字段单独说明人工已经批过。
+        "approval_state": "approved" if action == "approve" else "revision_requested",
+        # 人工一旦介入，自动收敛额度重新计一次：人已经看过这一版，后续那一轮
+        # 局部修订再自动消化一次是合理的；总量仍由规划预算兜住，不会无限收敛。
+        "auto_converge": 0,
+        "auto_converge_signature": "",
+        # 门禁的增删结果统一由 ``apply_gate_changes`` 产出：它默认只增不减，
+        # 撤销未命中时把现存清单一起回显，clear 未确认时不删任何一条。
+        "active_gates": gate_result["active_gates"],
     }
+    out.update(_gate_state_fields(gate_result))
+    return out
 
 
 def make_route_after_approval(max_plan_iterations: int = 4):
@@ -915,6 +1856,11 @@ def make_route_after_approval(max_plan_iterations: int = 4):
     """
 
     def route_after_approval(state: CollaborationState) -> str:
+        # 终止优先于任何动作：``/stop`` 是通过在挂起点写入 force_stop 来落地的
+        # （见 server.py 的 /stop），恢复时若这里不先判，就会沿着 human_action
+        # 继续去执行或重规划——那是"停不下来"，不是"停下来了"。
+        if state.get("force_stop"):
+            return "stop"
         action = state.get("human_action", "replan_full")
         if action == "approve":
             return "execute"
@@ -1093,6 +2039,21 @@ def make_deepseek_execute_node(model, prompt_cfg: dict | None = None, sandbox: S
                 "\n\n【交付要求】请把代码写成可直接运行的 Python 文件，"
                 "并同时给出 pytest 测试文件；后端会在沙箱里真实执行这些测试。"
             )
+            # 落盘模式要告诉模型：package_tree 下带目录的声明路径会按原样建目录，
+            # 模型照着真实包结构写（每段都给 `# path: pkg/mod.py`）就能落成包；
+            # 而 flat 下目录会被压平，带目录声明只是在给预检送拦截理由。
+            if getattr(sandbox, "layout", "flat") == "package_tree":
+                sandbox_note += (
+                    "落盘模式为 package_tree：请在每个代码块首行用 "
+                    "`# path: 相对路径` 声明完整路径（如 `# path: pkg/mod.py`），"
+                    "后端会按该路径逐级建目录并自动补齐各层 `__init__.py`；"
+                    "测试里的 import 用标准包路径（`from pkg.mod import x`），不要依赖扁平化加载。"
+                )
+            else:
+                sandbox_note += (
+                    "落盘模式为 flat：所有文件都会平铺到同一个目录，"
+                    "请用裸文件名、不要带 `pkg/` 之类目录前缀，模块之间直接 `import mod`。"
+                )
         requirement = _requirement_text(state)
         requirement_note = (
             f"\n\n【原始需求与验收契约】\n{requirement}" if requirement else ""
@@ -1103,7 +2064,11 @@ def make_deepseek_execute_node(model, prompt_cfg: dict | None = None, sandbox: S
             f"{requirement_note}{human_note}{sandbox_note}"
         )
         execution: ExecutionReport = invoke_structured(
-            model, ExecutionReport, _build_messages(system_prompt, user_prompt)
+            model,
+            ExecutionReport,
+            _build_messages(system_prompt, user_prompt),
+            thread_id=_thread_id_of(state, config),
+            repair_attempts=_repair_attempts_of(prompt_cfg),
         )
 
         meta: dict = {}
@@ -1143,15 +2108,47 @@ def make_deepseek_execute_node(model, prompt_cfg: dict | None = None, sandbox: S
     return deepseek_execute
 
 
+def _preflight_streak_fields(state: CollaborationState, codes: list[str], files: list[str]) -> dict:
+    """推进"连续多少轮结构预检失败"（**不分错误码**）与逐轮比对快照。
+
+    与 ``_preflight_stall_update`` 的分工：那个按"同一个码"计数，换码就归零；
+    这里不看码是否相同，只要本轮仍被预检阻断就 +1。两条计数并存，前者管
+    "同一个缺陷反复撞"，后者管"换个缺陷接着撞"。
+
+    本轮通过预检（或产物是纯文本 ``no_python``、根本没有阻断码）时归零，
+    并把快照清空：下一轮再失败要按"新一轮的第一轮"重新计数，而不是接着
+    很久以前那条陈旧链继续加。
+    """
+    if not codes:
+        return {
+            "preflight_fail_streak": 0,
+            "last_preflight_codes": [],
+            "last_artifact_files": [],
+        }
+    return {
+        "preflight_fail_streak": int(state.get("preflight_fail_streak", 0) or 0) + 1,
+        "last_preflight_codes": _normalize_codes(codes),
+        "last_artifact_files": _normalize_set(files),
+    }
+
+
 def make_gpt_refine_node(
     model,
     prompt_cfg: dict | None = None,
     max_feedback_chars: int = 1200,
+    preflight_stall_limit: int = 2,
+    preflight_global_stall_limit: int = 3,
 ):
     """⑤ GPT：复核执行与修复状态，输出补丁计划 + 归因结论。
 
     局部返工阈值不在这里：它由 ``make_route_after_refine`` 消费，
     复核节点自身只负责把 ``consecutive_execution_errors`` 往前推一格。
+
+    两道结构预检闸门都在这里生效，且都**不发模型调用**：
+
+    - ``preflight_stall_limit``：同一个错误码连续 N 轮 —— 管"同一个缺陷反复撞"；
+    - ``preflight_global_stall_limit``：连续 N 轮阻断且错误码集合没缩小、产出
+      文件集合没变 —— 管"换个缺陷接着撞"，也就是按码计数永远归零的那种空转。
     """
     prompt_cfg = prompt_cfg or {}
     system_prompt = prompt_cfg.get(
@@ -1159,7 +2156,7 @@ def make_gpt_refine_node(
         "复核执行结果与修复状态，输出补丁计划；仅当无报错且已达标时 patches 可为空列表 []。",
     )
 
-    def gpt_refine(state: CollaborationState) -> dict:
+    def gpt_refine(state: CollaborationState, config: Optional[RunnableConfig] = None) -> dict:
         writer = _safe_stream_writer()
         iteration = state.get("iterations", 0)
         review_round = state.get("review_rounds", 0) + 1
@@ -1173,6 +2170,116 @@ def make_gpt_refine_node(
             if current_errors
             else "【客观报错状态】当前无报错且校验通过"
         )
+
+        # 本轮预检的"错误码集合"与"产出文件集合"，两个计数闸门共用这一份。
+        preflight_codes = _preflight_codes_of(state)
+        preflight_files = _artifact_files_of(state)
+        streak_fields = _preflight_streak_fields(state, preflight_codes, preflight_files)
+
+        # 结构预检已经判"同一错误码连续多轮无变化"时，复核的结论是确定的：
+        # 这是结构缺陷，交人工。此时不必再调一次模型——模型看不到沙箱目录，
+        # 只会照着自己写过的 artifact 再自评一遍"包结构没问题"，白烧一次调用。
+        preflight_early = _preflight_gate(state, preflight_stall_limit)
+        if preflight_early is not None and preflight_early["exhausted"]:
+            revised = RevisedPlan(
+                feedback=_preflight_feedback(preflight_early),
+                patches=[
+                    Patch(
+                        target="package-layout",
+                        action=(
+                            f"按预检错误码 {preflight_early['code']} 修正产物目录结构与 "
+                            "`__init__.py`，使目标包可被真实 import"
+                        ),
+                    )
+                ],
+                acceptance=[],
+                status="FAIL",
+                route_to="HUMAN",
+                error_type="AMBIGUOUS_INPUT",
+                reason=preflight_early["summary"],
+                actionable_feedback=_preflight_feedback(preflight_early),
+            )
+            writer({
+                "stage": "gpt_refine",
+                "summary": (
+                    f"结构预检连续 {preflight_early['stall']} 轮报同一错误码"
+                    f"（{preflight_early['code']}），跳过模型复核直接交人工"
+                ),
+            })
+            return {
+                "revised_plan": revised,
+                "review_rounds": review_round,
+                # 结构缺陷不是"执行层连续失败"，不动这个计数器，
+                # 否则升级路径会被结构问题污染。
+                "consecutive_execution_errors": state.get(
+                    "consecutive_execution_errors", 0
+                ),
+                "plan_origin": state.get("plan_origin") or "initial",
+                "preflight_code": preflight_early["code"],
+                "preflight_stall": preflight_early["stall"],
+                # 两道计数器同步推进：按码计数已经耗尽，不分码的那条也照记，
+                # 否则人工放行后重新进入修复时基线是错的。
+                **streak_fields,
+            }
+
+        # 按码计数没耗尽，但可能是"换个码接着转"：错误码集合没缩小、产出文件
+        # 集合也没变，连续 N 轮都是这样。这类空转完全瞒得过按码计数（每轮都
+        # 换码，计数每次归零），只能靠不分码的那条计数兜住。
+        global_stall = _preflight_global_stall(
+            state, preflight_global_stall_limit, preflight_codes, preflight_files
+        )
+        if global_stall["triggered"]:
+            gates = str(state.get("active_gates") or "")
+            feedback = _global_stall_feedback(global_stall, gates)
+            revised = RevisedPlan(
+                feedback=feedback,
+                patches=[
+                    Patch(
+                        target="package-layout",
+                        action=(
+                            f"连续 {global_stall['streak']} 轮结构预检阻断且无收敛迹象"
+                            f"（错误码 {'、'.join(global_stall['codes'])}），"
+                            "需人工确认包层级与落盘模式后再出方案"
+                        ),
+                    )
+                ],
+                acceptance=[],
+                status="FAIL",
+                route_to="HUMAN",
+                error_type="AMBIGUOUS_INPUT",
+                reason=(
+                    f"全局防空转兜底：连续 {global_stall['streak']} 轮结构预检阻断，"
+                    "错误码集合未缩小且产出文件集合未变化"
+                ),
+                actionable_feedback=feedback,
+            )
+            writer({
+                "stage": "gpt_refine",
+                "summary": (
+                    f"全局防空转兜底：连续 {global_stall['streak']} 轮结构预检阻断无收敛"
+                    f"（错误码 {'、'.join(global_stall['codes'])}，"
+                    f"产出文件集合未变化：{_clip('、'.join(global_stall['files'][:6]), 200)}），"
+                    "跳过模型复核直接交人工；建议核对真实包层级与落盘模式后重新出方案"
+                ),
+            })
+            out = {
+                "revised_plan": revised,
+                "review_rounds": review_round,
+                # 同按码分支：结构缺陷不算执行层连续失败，别污染升级路径。
+                "consecutive_execution_errors": state.get(
+                    "consecutive_execution_errors", 0
+                ),
+                "plan_origin": state.get("plan_origin") or "initial",
+                "preflight_code": (global_stall["codes"] or [""])[0],
+                "preflight_stall": int(state.get("preflight_stall", 0) or 0),
+                "global_stall_reason": feedback,
+                **streak_fields,
+            }
+            # 早退时保留既有活动门禁：人工写下的约束跨版成立，中断后接手的人
+            # 必须还看得见它们，不能因为"这轮没走正常复核"就丢失。
+            if gates.strip():
+                out["active_gates"] = _merge_active_gates(gates, "")
+            return out
 
         fix_section = ""
         if prev_fix is not None:
@@ -1204,7 +2311,11 @@ def make_gpt_refine_node(
             f"{fix_section}"
         )
         revised: RevisedPlan = invoke_structured(
-            model, RevisedPlan, _build_messages(system_prompt, user_prompt)
+            model,
+            RevisedPlan,
+            _build_messages(system_prompt, user_prompt),
+            thread_id=_thread_id_of(state, config),
+            repair_attempts=_repair_attempts_of(prompt_cfg),
         )
 
         # 验收文件硬校验：需求明确要求"原样落盘的验收测试"没被本轮收集到时，
@@ -1234,6 +2345,40 @@ def make_gpt_refine_node(
             writer({
                 "stage": "gpt_refine",
                 "summary": f"验收文件硬校验未通过：缺少 {', '.join(gate['missing'])}，已强制判 FAIL",
+            })
+
+        # 结构预检硬校验：与验收文件校验同层，但治的是另一类病——
+        # 落盘前的目录/包层级不成立，沙箱根本没跑测试，模型却会把它当代码错去猜。
+        # 这里直接改判并给出结构修改条件；同一错误码连续多轮无变化时升级为人工。
+        preflight = _preflight_gate(state, preflight_stall_limit)
+        if preflight is not None:
+            revised = RevisedPlan(
+                feedback=(
+                    f"{_preflight_feedback(preflight)}\n"
+                    f"（模型自评已被结构预检改判，仅供参考：{_clip(revised.feedback, 400)}）"
+                ),
+                patches=[
+                    Patch(
+                        target="package-layout",
+                        action=(
+                            f"按预检错误码 {preflight['code']} 修正产物目录结构与 "
+                            "`__init__.py`，使目标包可被真实 import"
+                        ),
+                    )
+                ],
+                acceptance=revised.acceptance,
+                status="FAIL",
+                route_to="HUMAN" if preflight["exhausted"] else "DEEPSEEK",
+                error_type="AMBIGUOUS_INPUT" if preflight["exhausted"] else "EXECUTION_ERROR",
+                reason=preflight["summary"],
+                actionable_feedback=_preflight_feedback(preflight),
+            )
+            writer({
+                "stage": "gpt_refine",
+                "summary": (
+                    f"结构预检拦截（{preflight['code']}，连续 {preflight['stall']} 轮）："
+                    + ("已升级人工" if preflight["exhausted"] else "打回执行层修正结构")
+                ),
             })
 
         # 归因计数器在节点内推进（路由函数保持只读，便于单测直接断言路由）。
@@ -1290,6 +2435,14 @@ def make_gpt_refine_node(
             "review_rounds": review_round,
             "consecutive_execution_errors": consecutive_out,
             "plan_origin": plan_origin_out,
+            # 记下本轮的结构预检结论码与停滞计数，下一轮 gpt_refine 据此判断
+            # "是不是同一个结构缺陷又原地转了一圈"。空码表示本轮预检通过（或没开预检），
+            # 停滞计数随之清零。
+            "preflight_code": preflight["code"] if preflight else "",
+            "preflight_stall": preflight["stall"] if preflight else 0,
+            # 不分码的连续计数走常规路径时同样要落：本轮通过预检就归零，
+            # 否则下一轮再失败会接着旧的链条往上加，等于凭空多算好几轮。
+            **streak_fields,
         }
 
     return gpt_refine
@@ -1338,7 +2491,11 @@ def make_deepseek_fix_node(model, prompt_cfg: dict | None = None, sandbox: Sandb
         )
 
         fix: FixReport = invoke_structured(
-            model, FixReport, _build_messages(system_prompt, user_prompt)
+            model,
+            FixReport,
+            _build_messages(system_prompt, user_prompt),
+            thread_id=_thread_id_of(state, config),
+            repair_attempts=_repair_attempts_of(prompt_cfg),
         )
 
         meta: dict = {}
@@ -1720,9 +2877,32 @@ def make_human_escalation_node(max_total_rounds: int = 12):
         comment = ""
         if isinstance(decision, dict):
             comment = str(decision.get("comment") or decision.get("notes") or "")
+        gate_payload = _gate_payload(decision)
 
         writer({"stage": "human_escalation", "summary": f"人工选择 {action}"})
+        # 人工在这个断点写下的约束同属"已生效的门禁"，跨版保留。
+        # 与 ``human_comment`` 并行存在：后者按轮更新，前者只增不减。
+        # 条目级增删与审批断点走同一套语义：这里也接受 gate_action / remove_gates
+        # / confirm_clear，撤销未命中同样把现存清单回显出来。
+        gate_result = apply_gate_changes(
+            state.get("active_gates", ""),
+            gate_action=gate_payload["gate_action"],
+            new_gates=gate_payload["new_gates"],
+            remove_gates=gate_payload["remove_gates"],
+            confirm_clear=gate_payload["confirm_clear"],
+            promote=comment if action != "stop" else "",
+        )
+        if gate_result["gate_touched"]:
+            writer(
+                {
+                    "stage": "human_escalation",
+                    "summary": f"活动门禁变更：\n{gate_result['gate_feedback']}",
+                }
+            )
+
         out: dict = {"escalation_action": action, "human_comment": comment}
+        out["active_gates"] = gate_result["active_gates"]
+        out.update(_gate_state_fields(gate_result))
         if action == "stop":
             out["force_stop"] = True
         elif action == "replan":
@@ -1755,6 +2935,105 @@ def route_after_plan(state: CollaborationState) -> str:
     而人工参与过的计划仍要完整走一遍审核与审批，保持人对方向的最终控制权。
     """
     return "execute" if state.get("plan_origin") == "attribution" else "review"
+
+
+def _plan_signature(plan) -> str:
+    """给一版计划算一个"内容指纹"，用来判断自动收敛的一轮到底有没有改动。
+
+    只取会实质影响执行的部分（approach + 步骤 id/描述/做法），不取 version：
+    version 每轮必然 +1，带上它的话"两版计划一字未改"也会被判成有进展，
+    自动收敛就会把同一版计划原地重审一遍。
+    """
+    if plan is None:
+        return ""
+    steps = getattr(plan, "steps", None) or []
+    parts = [str(getattr(plan, "approach", "") or "")]
+    for step in steps:
+        parts.append(
+            "|".join(
+                str(getattr(step, field, "") or "")
+                for field in ("step_id", "step", "detail")
+            )
+        )
+    return "\x1f".join(parts)
+
+
+def make_route_after_review(
+    max_plan_iterations: int = 4,
+    auto_converge_rounds: int = 1,
+):
+    """审核后的去向：受控自动收敛 ／ 交还人工审批。
+
+    这里把原先"``gpt_review`` 恒连 ``human_approval``"的硬连线改成条件边。
+    保留人工审批是硬约束，自动收敛只是**在人工放行之前**替人挡掉一次明显
+    可自动消化的小改动：
+
+    - 只有 ``revision_scope == "partial"`` 才收敛：方向级问题（full）必须由人定；
+    - 只要有 ``blocker`` 就不收敛：阻塞级问题意味着前提或契约不成立，不能自己改；
+    - 扣掉预算：``plan_iterations`` 已顶到 ``max_plan_iterations + extra_plan_budget``
+      时直接交人，避免自动收敛把规划预算偷偷烧光；
+    - 扣除"无进展"：上一轮自动收敛出的计划与当前这版内容指纹一致（说明规划层
+      没有实质改动），再收敛一次也是同一版原地重审，直接交人；
+    - 次数封顶：``auto_converge`` 已达 ``auto_converge_rounds`` 就交人，所以
+      默认配置下最多收敛 1 轮，第 2 次审核一定落到 ``human_approval``。
+
+    ``auto_converge_rounds <= 0`` 时完全退化为旧行为（每轮必停审批）。
+    """
+
+    def route_after_review(state: CollaborationState) -> str:
+        review = state.get("review")
+        if review is None:
+            # 没有审核结论就无从判断收不收敛，交给人工看一眼最安全。
+            return "human"
+        if auto_converge_rounds <= 0:
+            return "human"
+        if getattr(review, "revision_scope", "none") != "partial":
+            return "human"
+        if getattr(review, "has_blocker", False):
+            return "human"
+        if int(state.get("auto_converge", 0) or 0) >= auto_converge_rounds:
+            return "human"
+        budget = max_plan_iterations + int(state.get("extra_plan_budget", 0) or 0)
+        if max_plan_iterations > 0 and state.get("plan_iterations", 1) >= budget:
+            return "human"
+        previous = state.get("auto_converge_signature")
+        if previous and previous == _plan_signature(state.get("plan")):
+            return "human"
+        return "auto_converge"
+
+    return route_after_review
+
+
+def auto_converge_node(state: CollaborationState) -> dict:
+    """图内受控自动收敛：把这一版计划送回规划层做一次局部修订。
+
+    节点内部**不改计划、不调模型**，只写"该怎么返工"的意图字段，真正的
+    修订仍由 ``gemini_plan`` 的既有局部微调模式完成（它的提示词本来就吃
+    ``plan_mode="partial"`` + 上一版 ``review``）。这样自动收敛不需要复制
+    一份规划逻辑，也不会在执行路径上多出任何一条模型调用。
+    """
+    writer = _safe_stream_writer()
+    review = state.get("review")
+    plan = state.get("plan")
+    rounds = int(state.get("auto_converge", 0) or 0)
+    writer({
+        "stage": "auto_converge",
+        "summary": (
+            f"审核判定局部微调（{len(getattr(review, 'issues', []) or [])} 条意见、"
+            f"无 blocker），自动收敛第 {rounds + 1} 轮，暂不打断人工"
+        ),
+    })
+    return {
+        # 归零人工动作：这一轮返工是图自己发起的，不能继承上一轮"人工已放行"
+        # 的语义，否则审批路由会把陈旧的 human_action 当成"本轮已获批"。
+        "human_action": "",
+        "human_approved": False,
+        "plan_mode": "partial",
+        "auto_converge": rounds + 1,
+        # 记下"送去收敛的那一版"，下一轮审核据此判断规划层有没有实质改动。
+        "auto_converge_signature": _plan_signature(plan),
+        "approval_state": "auto_converging",
+    }
 
 
 class UnconfiguredModel:
@@ -1814,6 +3093,18 @@ def build_graph(
     max_feedback_chars = workflow_cfg.get("max_feedback_chars", 1200)
     # 首轮需求摘要的长度上限；摘要要随三处提示词下发，太长会让提示词线性膨胀。
     max_requirement_chars = workflow_cfg.get("max_requirement_chars", 4000)
+    # 图内受控自动收敛的轮数上限。0 = 关闭（退化为"每轮审核后必停人工审批"）。
+    auto_converge_rounds = workflow_cfg.get("auto_converge_rounds", 1)
+    # 同一个结构预检错误码连续出现多少次后不再重试、直接交人工。
+    # 取 2 = 允许执行层按预检提示改一次结构，第二次还报同一码就认定改不动了。
+    # 设为 0 关闭升级（仍会拦截并给出结构修改条件，但会一直留在修复回环里）。
+    preflight_stall_limit = workflow_cfg.get("preflight_stall_limit", 2)
+    # 不分错误码的连续预检失败上限：错误码集合没缩小、产出文件集合也没变，
+    # 连续到这么多轮就判定"换个缺陷接着撞"的全局空转，直接交人工。
+    # 取 3 的理由：两轮就判太早（模型常常是先补 `__init__.py` 再改 import 路径，
+    # 两轮里还在动），四轮则已经白烧三次模型调用；三轮回本最划算。
+    # 设为 0 关闭该兜底（按码计数那条仍然生效）。
+    preflight_global_stall_limit = workflow_cfg.get("preflight_global_stall_limit", 3)
 
     g = StateGraph(CollaborationState)
 
@@ -1831,7 +3122,13 @@ def build_graph(
     )
     g.add_node(
         "gpt_refine",
-        make_gpt_refine_node(gpt, prompts.get("gpt_refine"), max_feedback_chars),
+        make_gpt_refine_node(
+            gpt,
+            prompts.get("gpt_refine"),
+            max_feedback_chars,
+            preflight_stall_limit,
+            preflight_global_stall_limit,
+        ),
     )
     g.add_node(
         "deepseek_fix",
@@ -1853,7 +3150,19 @@ def build_graph(
             "execute": "deepseek_execute",
         },
     )
-    g.add_edge("gpt_review", "human_approval")
+    # 审核后不再是"硬连人工审批"，而是先看这一版能否自动收敛一轮：
+    # 局部微调 + 无 blocker + 未顶预算 + 上轮确有进展才收敛，其余一律交人。
+    g.add_node("auto_converge", auto_converge_node)
+    g.add_conditional_edges(
+        "gpt_review",
+        make_route_after_review(max_plan_iterations, auto_converge_rounds),
+        {
+            # 保留最终人工审批：自动收敛只是把明显可自动消化的一轮挡在前面。
+            "human": "human_approval",
+            "auto_converge": "auto_converge",
+        },
+    )
+    g.add_edge("auto_converge", "gemini_plan")
 
     g.add_conditional_edges(
         "human_approval",
@@ -1864,6 +3173,8 @@ def build_graph(
             "replan_full": "gemini_plan",
             # 预算耗尽时不再静默放行，改为把选择权交还人工。
             "plan_exhausted": "plan_budget_interrupt",
+            # ``/stop`` 在挂起点写入 force_stop 后，恢复时从这里直接收尾。
+            "stop": END,
         },
     )
 

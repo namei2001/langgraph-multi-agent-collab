@@ -1,6 +1,6 @@
 # LangGraph 多模型协作（DSH 插件）
 
-把 Gemini→GPT→DeepSeek 协作服务包装成四个 Agent 工具：先规划、再审核、停在人工审批，
+把 Gemini→GPT→DeepSeek 协作服务包装成五个 Agent 工具：先规划、再审核、停在人工审批，
 决策之后才真正执行代码；执行结果由 GPT 复核并按归因自动分流（执行层偏差 → DeepSeek 修复、
 方案层缺陷 → 重规划跳过审核+审批自动返工、前提缺失 → 人工挂起），收敛后交付；
 此外还能查看与在线切换三个角色各自使用的模型。
@@ -44,12 +44,15 @@
 
 参数：`thread_id`（任务唯一 id，后续审批要复用它）、`message`（任务目标）。
 
-返回两种结局：
+返回三种结局：
 
 - `pending_approval` —— 流程停在人工审批，摘要里带计划版本/目标/方案/步骤/验收、
   GPT 审核结论与逐条问题、以及推荐动作。
 - `done` —— 链路已跑完，`data.result` 是最终产物，`data.report` 是修复报告
   （`verification_passed`、`remaining_errors`）。
+- `stopped` —— 被 `action=stop` / `langgraph_collab_stop` 终止，**不是交付**：
+  `data.stop_reason` 说明为什么停，`data.result` 只可能是终止前已有的半成品。
+  摘要会明确写"已终止（未交付产物）"，要重新交付请另起 `thread_id`。
 
 ### `langgraph_collab_approve`
 
@@ -61,7 +64,7 @@
 | `revise_partial` | 方向认可，只让 Gemini 微调步骤（计划版本 +1） |
 | `replan_full` | 方向不认可，推翻原路径重新规划 |
 | `retry_more` | 修复轮次耗尽后追加轮次，轮数由 `extra_retries` 指定（默认 1） |
-| `stop` | 终止，按 `force_stop` 结束流程 |
+| `stop` | 终止，按 `force_stop` 结束流程；计划版本与 `active_gates` 原样保留，终态报 `stopped` |
 | `replan` | `human_escalation` / `retry_exhausted_interrupt` / `plan_budget_interrupt` 挂起时回到规划层重做方案 |
 | `retry` | **仅用于 `human_escalation` 挂起**：判定问题确实在执行层，绕过规划直接再执行一次 |
 | `execute` | **仅用于 `plan_budget_interrupt` 挂起**：按当前计划执行，不再追加规划预算 |
@@ -69,6 +72,24 @@
 `revise_partial` / `replan_full` / `replan` 的 `comment` 会作为修改意见传给规划模型，建议必填。
 `plan_mode`（`partial` / `full`）用来指定规划层走局部调整还是推翻技术路径，
 缺省按动作推断（`revise_partial` → `partial`，其余 → `full`）。
+
+这三个动作提交后会做一次**有界短轮询**：`revise_partial` 提交前先读一次 `/state`
+拿到基线计划指纹（这次基线预读不计入上限），之后**最多 3 次**只读 `GET /state`
+（第 1 次立即读，其后间隔 800ms）。任何一条成立就立刻停：
+
+| 停止原因 | 触发条件 |
+| --- | --- |
+| `awaiting_human` | 已到达人工审批断点 |
+| `new_plan` | 计划指纹与基线不同，已产出新版本 |
+| `left_gemini_plan` | 既未停在人工断点、`next` 里也没有 `gemini_plan`，说明已离开规划阶段 |
+| `exhausted` | 查满 3 次仍停在 `gemini_plan`，如实报"还没出结果"，不回填成完成 |
+| `state_read_failed` | 读状态本身失败：只试这 1 次就放弃，如实报"无法核实"，不重试也不重新提交 |
+
+摘要里会写明"只读核查 `/state` N 次（上限 3 次）"、停止原因、当前待执行节点/阶段/
+计划版本，以及每次读到的阶段与指纹轨迹。审批请求失败（如客户端 `fetch failed`）时
+这句话会额外说明"未做任何重试提交"——核查是通过只读通道做真实状态确认，不是重试。
+
+`approve` 与 `retry*` / `execute` / `stop` 不轮询：它们的结果由后端响应本身给出。
 
 三种挂起的语义要分清，别把动作混用：
 
@@ -82,6 +103,26 @@
 > 后端这两种预算断点的载荷 `stage` 分别是 `gpt_refine`（沿用它所在节点的阶段名）和
 > `human_approval`（另带 `requested_action` 字段）。插件按这两个特征把它们翻译成
 > 上面的语义标签，工具摘要会写明是哪一种。
+
+### `langgraph_collab_stop`
+
+参数：`thread_id`，可选 `reason`（只写进状态供审计，不会发给任何模型）。
+
+**纯控制面终止**：只把 `force_stop` 写进线程并释放挂起的断点，**不恢复图执行**，
+因此不会触发任何上游模型调用。什么时候必须用它而不是 `approve` 的 `action=stop`：
+
+`/approve` 的语义是"恢复挂起的图"，恢复后图还要跑完当前节点的剩余逻辑再分流；
+如果那之前排着一次模型调用，停止就得等那次调用返回——而上游超时 502 的时候，
+恰恰是它等不到的时候（此时 `/approve` 自己也会卡在同一条超时链路上）。
+
+| 结局 | 说明 |
+| --- | --- |
+| `already_stopped: true` | 幂等：线程此前已停，如实回显 `next` 与 `approval_stage` |
+| `released_from` | 本次释放掉的挂起节点列表；写入后 `next` 清空，线程收尾 |
+| `model_calls: 0` | 明确交代这条路径没有调过模型 |
+
+线程没有挂起点（已跑完或正在跑）时退化为只写 `force_stop`：图内所有路由函数
+都把 `force_stop` 放在首判，正在跑的链路会在下一个节点边界收尾。
 
 ### `langgraph_collab_get_models`
 
@@ -147,7 +188,7 @@ HTTP 层失败不会抛出，而是返回 `ok: false` 加原文：
 ## 自测
 
 ```bash
-# 1) schema 合法性：用 DSH 自己的 assertSupportedJsonSchema 校验四个工具
+# 1) schema 合法性：用 DSH 自己的 assertSupportedJsonSchema 校验五个工具
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_schema_check.mjs"
 
 # 2) 工具单元测试：替身 fetch，钉住 URL/方法/请求体/摘要/错误透传
@@ -155,6 +196,9 @@ $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_model_tools.mjs
 
 # 3) 断点文案测试：三类断点的 stage/字段组合，钉住标签与可选动作提示
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_pending_labels.mjs"
+
+# 3b) 有界短轮询测试：脚本化 /state 序列，钉住三次上限、五种提前退出与假报错核查
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_bounded_poll.mjs"
 
 # 4) 端到端：需要后台起着 backend/_plugin_e2e_server.py（脚本化假模型）
 $env:ENDPOINT="http://127.0.0.1:8031"

@@ -12,13 +12,16 @@ from langchain_openai import ChatOpenAI
 
 import graph
 from graph import (
+    DEFAULT_MAX_RETRIES,
     DEFAULT_MODEL_NAMES,
+    DEFAULT_REQUEST_TIMEOUT,
     MODEL_BUILDERS,
     ROLE_DEFAULT_KEY_ENV,
     ROLE_DEFAULT_PROVIDER,
     _api_key,
     _extra_body,
     _build_role,
+    _transport_kwargs,
     build_models_lenient,
 )
 
@@ -159,3 +162,73 @@ def test_missing_key_degrades_only_that_role(monkeypatch):
     assert "gemini" in errors
     assert "deepseek" not in errors
     assert isinstance(models[2], ChatDeepSeek)
+
+
+# --------------------------------------------------------------- 超时与重试
+#
+# 这组测试钉住的是"客户端请求不会无限期挂住"。之前三个构造器都没传超时，
+# 底层 OpenAI SDK 的 read 默认是 600 秒、重试默认 2 次，一次卡住的上游调用
+# 可以让请求挂近半小时；调用方先放弃，服务端节点却还停在原地。
+
+
+def test_transport_defaults_are_finite():
+    """未配置时也必须给出有限超时与有限重试，不能回落成 SDK 的长默认值。"""
+    kwargs = _transport_kwargs({})
+    assert kwargs["request_timeout"] == DEFAULT_REQUEST_TIMEOUT
+    assert kwargs["request_timeout"] <= 300
+    assert kwargs["max_retries"] == DEFAULT_MAX_RETRIES
+    assert kwargs["max_retries"] <= 2
+
+
+def test_transport_can_be_overridden_per_role():
+    kwargs = _transport_kwargs({"request_timeout": 300, "max_retries": 0})
+    assert kwargs == {"request_timeout": 300.0, "max_retries": 0}
+
+
+def test_transport_rejects_nonsense_values():
+    """写错配置时回落默认值，而不是把超时变成"无限"或负数。"""
+    assert _transport_kwargs({"request_timeout": "abc"})["request_timeout"] == DEFAULT_REQUEST_TIMEOUT
+    assert _transport_kwargs({"request_timeout": 0})["request_timeout"] == DEFAULT_REQUEST_TIMEOUT
+    assert _transport_kwargs({"request_timeout": -5})["request_timeout"] == DEFAULT_REQUEST_TIMEOUT
+    assert _transport_kwargs({"max_retries": -2})["max_retries"] == DEFAULT_MAX_RETRIES
+    assert _transport_kwargs({"max_retries": "many"})["max_retries"] == DEFAULT_MAX_RETRIES
+
+
+def test_timeout_alias_accepted():
+    """``timeout`` 只是别名，避免有人按直觉写法配了个"看起来生效"的值。"""
+    assert _transport_kwargs({"timeout": 45})["request_timeout"] == 45.0
+    # 显式 request_timeout 优先于别名
+    assert _transport_kwargs({"timeout": 45, "request_timeout": 90})["request_timeout"] == 90.0
+
+
+def test_openai_compatible_client_gets_timeout(monkeypatch):
+    monkeypatch.setenv("MODELGO_API_KEY", "mgk-test")
+    model = _build_role(
+        "gemini",
+        _cfg(gemini={
+            "provider": "openai",
+            "name": "gemini-4-neon",
+            "base_url": "https://gateway.example/v1",
+            "api_key_env": "MODELGO_API_KEY",
+        }),
+    )
+    assert model.root_client.timeout == DEFAULT_REQUEST_TIMEOUT
+    assert model.max_retries == DEFAULT_MAX_RETRIES
+
+
+def test_deepseek_client_gets_timeout(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    model = _build_role("deepseek", _cfg(deepseek={"name": "deepseek-flash"}))
+    assert model.root_client.timeout == DEFAULT_REQUEST_TIMEOUT
+    assert model.max_retries == DEFAULT_MAX_RETRIES
+
+
+def test_google_client_gets_timeout(monkeypatch):
+    """google 客户端的字段名是 ``timeout``，不能跟着 OpenAI 用 request_timeout。"""
+    monkeypatch.setenv("GOOGLE_API_KEY", "g-test")
+    model = _build_role(
+        "gemini",
+        _cfg(gemini={"provider": "google", "name": "gemini-2.5-flash"}),
+    )
+    assert model.timeout == DEFAULT_REQUEST_TIMEOUT
+    assert model.max_retries == DEFAULT_MAX_RETRIES

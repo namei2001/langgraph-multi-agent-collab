@@ -597,7 +597,7 @@ def test_build_graph_reads_new_workflow_limits(tmp_path):
     workflow = cfg["workflow"]
     assert workflow["max_local_retries"] == 3
     assert workflow["max_total_rounds"] == 12
-    assert workflow["max_feedback_chars"] == 1200
+    assert workflow["max_feedback_chars"] == 3000
 
     # 传自定义 cfg 时以传入值为准
     custom = {"workflow": {"max_local_retries": 5, "max_total_rounds": 20, "max_feedback_chars": 300}}

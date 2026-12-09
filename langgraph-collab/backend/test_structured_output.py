@@ -305,6 +305,85 @@ def test_invoke_structured_prefers_text_path_over_tool_choice():
     assert calls == ["text"]
 
 
+def test_invoke_structured_reports_the_thread_id_as_the_session(monkeypatch):
+    """thread_id 必须被带到记账出口，且与 call_id 共用同一次调用。
+
+    用真实的 usage_reporter 而不是替身：这条链路的价值就在于"节点知道的线程身份"
+    能一路走到 outbox 里，中间任何一环断了都应该在这里失败。
+    """
+    import usage_reporter
+
+    seen = []
+
+    class Recorder:
+        def report(self, **kwargs):
+            seen.append(kwargs)
+            return True
+
+    monkeypatch.setattr(usage_reporter, "get_reporter", lambda: Recorder())
+
+    class Echo:
+        def invoke(self, messages):
+            return AIMessage(content='{"name": "a", "count": 1}')
+
+    invoke_structured(Echo(), Tiny, [HumanMessage(content="x")], thread_id="lg-accept-901")
+
+    assert len(seen) == 1
+    assert seen[0]["session"] == "lg-accept-901"
+    assert seen[0]["call_id"]
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+def test_a_missing_thread_id_reports_a_null_session(monkeypatch, blank):
+    """没传线程身份就记 null——不猜、不借用上一次的 thread_id。"""
+    import usage_reporter
+
+    seen = []
+
+    class Recorder:
+        def report(self, **kwargs):
+            seen.append(kwargs)
+            return True
+
+    monkeypatch.setattr(usage_reporter, "get_reporter", lambda: Recorder())
+
+    class Echo:
+        def invoke(self, messages):
+            return AIMessage(content='{"name": "a", "count": 1}')
+
+    invoke_structured(Echo(), Tiny, [HumanMessage(content="x")], thread_id=blank)
+
+    assert len(seen) == 1
+    assert seen[0]["session"] == blank
+
+
+def test_one_logical_call_shares_one_call_id_across_a_parse_failure(monkeypatch):
+    """解析失败也必须只记一条、且报告为 error——否则一次调用会被记两次。"""
+    import usage_reporter
+
+    seen = []
+
+    class Recorder:
+        def report(self, **kwargs):
+            seen.append(kwargs)
+            return True
+
+    monkeypatch.setattr(usage_reporter, "get_reporter", lambda: Recorder())
+
+    class Garbage:
+        def invoke(self, messages):
+            return AIMessage(content="完全不是 JSON")
+
+    with pytest.raises(StructuredOutputError):
+        invoke_structured(Garbage(), Tiny, [HumanMessage(content="x")], thread_id="lg-accept-902")
+
+    assert len(seen) == 1
+    assert seen[0]["session"] == "lg-accept-902"
+    assert seen[0]["error"] is not None
+    # 响应本身带回来了，所以用量仍然是 known，不是 unknown
+    assert seen[0]["message"] is not None
+
+
 def test_invoke_structured_works_for_real_schema_roundtrip():
     """走一遍完整 Schema 的 JSON 往返，确认枚举/可选字段都能被 model_validate_json 接住。"""
 
@@ -349,6 +428,227 @@ def test_plan_steps_roundtrip_through_text_path():
     assert plan.version == 2
     assert [s.step_id for s in plan.steps] == ["S1", "S2"]
     assert plan.revision_notes == "只改 S2"
+
+
+# ------------------------------------------------- 自然语言退化（deepseek_execute 实测）
+
+
+# 复现这次真实故障的正文形态：finish_reason=stop、有正文、但通篇是自然语言
+# 步骤清单，一个 JSON 对象都没有。它不是被 max_tokens 截断，也不是空响应。
+_NATURAL_LANGUAGE_EXECUTION = (
+    "我会先检查工作目录当前状态，然后在 `.sandbox` 中创建这两个文件，"
+    "并从项目根目录使用指定命令运行测试。\n\n"
+    "- 检查 `.sandbox` 是否存在以及 pytest 是否可用。\n"
+    "- 创建 `mathx.py` 和 `test_mathx.py`。\n\n"
+    "【执行步骤】\n"
+    "1. 定位项目根目录与 `.sandbox` 状态。\n"
+    "2. 写入 `mathx.py`（仅 `add(a, b)`）。\n"
+)
+
+
+def test_natural_language_response_reports_the_real_cause():
+    """正常结束但没有 JSON，报错要说"退化成自然语言"，别只甩一句"响应为空"。"""
+
+    class Chatty:
+        def invoke(self, messages):
+            return AIMessage(
+                content=_NATURAL_LANGUAGE_EXECUTION,
+                response_metadata={"finish_reason": "stop"},
+                usage_metadata={
+                    "input_tokens": 900,
+                    "output_tokens": 814,
+                    "total_tokens": 1714,
+                },
+            )
+
+    with pytest.raises(StructuredOutputError) as excinfo:
+        invoke_structured(Chatty(), ExecutionReport, [HumanMessage(content="x")])
+
+    message = str(excinfo.value)
+    assert "响应为空，找不到任何 JSON 对象" in message
+    assert "finish_reason=stop" in message
+    assert "output_tokens=814" in message
+    # 关键：指出这是"退化成自然语言"，而不是让人去调 max_tokens
+    assert "自然语言" in message
+    # 截断提示不该出现在这里——它会把排查引向错误方向
+    assert "调大该角色 max_tokens" not in message
+
+
+def test_a_truncated_response_still_blames_the_token_budget():
+    """反向断言：finish_reason=length 时提示必须仍然指向预算，不能被上面的改动冲掉。"""
+
+    class Cut:
+        def invoke(self, messages):
+            return AIMessage(
+                content='{"artifact": "code", "logs": "ok"',
+                response_metadata={"finish_reason": "length"},
+                usage_metadata={
+                    "input_tokens": 900,
+                    "output_tokens": 32768,
+                    "total_tokens": 33668,
+                    "output_token_details": {"reasoning": 12000},
+                },
+            )
+
+    with pytest.raises(StructuredOutputError) as excinfo:
+        invoke_structured(Cut(), ExecutionReport, [HumanMessage(content="x")])
+    message = str(excinfo.value)
+    assert "调大该角色 max_tokens" in message
+    assert "自然语言" not in message
+
+
+def test_repair_attempt_asks_once_more_and_succeeds():
+    """repair_attempts=1：第一次退化成自然语言，第二次给了 JSON 就应当成功。"""
+
+    class Recovers:
+        def __init__(self):
+            self.calls = 0
+            self.prompts = []
+
+        def invoke(self, messages):
+            self.calls += 1
+            self.prompts.append(messages)
+            if self.calls == 1:
+                return AIMessage(
+                    content=_NATURAL_LANGUAGE_EXECUTION,
+                    response_metadata={"finish_reason": "stop"},
+                )
+            return AIMessage(
+                content='{"artifact": "code", "logs": "ok", "errors": ""}',
+                response_metadata={"finish_reason": "stop"},
+            )
+
+    model = Recovers()
+    report = invoke_structured(
+        model,
+        ExecutionReport,
+        [HumanMessage(content="x")],
+        repair_attempts=1,
+    )
+    assert report.artifact == "code"
+    assert model.calls == 2
+    # 第二次请求必须带上纠正指令，且首轮提示词原样保留（Schema 说明不能丢）
+    second = model.prompts[1]
+    assert "【上一次输出没有通过解析】" in second[-1].content
+    assert "ExecutionReport Schema" in second[-1].content
+    assert "【目标 Schema】ExecutionReport" in second[0].content
+
+
+def test_repair_attempts_default_to_no_retry():
+    """缺省 repair_attempts=0：不重问，既有调用方一次也不多花。"""
+
+    class Chatty:
+        def __init__(self):
+            self.calls = 0
+
+        def invoke(self, messages):
+            self.calls += 1
+            return AIMessage(content=_NATURAL_LANGUAGE_EXECUTION)
+
+    model = Chatty()
+    with pytest.raises(StructuredOutputError):
+        invoke_structured(model, ExecutionReport, [HumanMessage(content="x")])
+    assert model.calls == 1
+
+
+def test_repair_attempts_exhausted_reraises_the_last_error():
+    """重问次数用尽后抛最后一次的错误，且每次尝试都真实发生。"""
+
+    class AlwaysChatty:
+        def __init__(self):
+            self.calls = 0
+
+        def invoke(self, messages):
+            self.calls += 1
+            return AIMessage(content=_NATURAL_LANGUAGE_EXECUTION)
+
+    model = AlwaysChatty()
+    with pytest.raises(StructuredOutputError) as excinfo:
+        invoke_structured(
+            model,
+            ExecutionReport,
+            [HumanMessage(content="x")],
+            repair_attempts=2,
+        )
+    assert model.calls == 3  # 1 + 2 repair attempts
+    assert "自然语言" in str(excinfo.value)
+
+
+def test_repair_never_triggers_on_transport_errors():
+    """网络/超时类异常不重试：重问一遍只是把同样的失败再花一次钱。"""
+
+    class Offline:
+        def __init__(self):
+            self.calls = 0
+
+        def invoke(self, messages):
+            self.calls += 1
+            raise TimeoutError("read timed out")
+
+    model = Offline()
+    with pytest.raises(TimeoutError):
+        invoke_structured(
+            model,
+            ExecutionReport,
+            [HumanMessage(content="x")],
+            repair_attempts=2,
+        )
+    assert model.calls == 1
+
+
+def test_each_repair_attempt_is_reported_as_its_own_call():
+    """每次真实请求各记一条账：不能把两次请求合并成一条。"""
+
+    reported = []
+
+    class Recovers:
+        def __init__(self):
+            self.calls = 0
+
+        def invoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(content=_NATURAL_LANGUAGE_EXECUTION)
+            return AIMessage(content='{"artifact": "a", "logs": "", "errors": ""}')
+
+    class FakeReporter:
+        def report(self, **kwargs):
+            reported.append(kwargs)
+
+    model = Recovers()
+    original = structured.usage_reporter.get_reporter
+    structured.usage_reporter.get_reporter = lambda: FakeReporter()
+    try:
+        invoke_structured(
+            model,
+            ExecutionReport,
+            [HumanMessage(content="x")],
+            repair_attempts=1,
+        )
+    finally:
+        structured.usage_reporter.get_reporter = original
+
+    assert len(reported) == 2
+    first, second = reported
+    assert first["call_id"] != second["call_id"]
+    assert first["error"] is not None  # 失败那次要带 error
+    assert second["error"] is None  # 成功那次不带
+
+
+def test_fenced_json_is_still_accepted_with_repair_enabled():
+    """围栏 JSON 本来就该被剥掉；加上重问逻辑后不能反而解析失败。"""
+
+    class Fenced:
+        def invoke(self, messages):
+            return AIMessage(
+                content='```json\n{"artifact": "a", "logs": "l", "errors": ""}\n```',
+                response_metadata={"finish_reason": "stop"},
+            )
+
+    report = invoke_structured(
+        Fenced(), ExecutionReport, [HumanMessage(content="x")], repair_attempts=1
+    )
+    assert report.artifact == "a"
 
 
 def test_module_exports_are_complete():

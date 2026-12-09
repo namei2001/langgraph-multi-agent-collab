@@ -9,8 +9,22 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
 from fakes import FakeModels
-from graph import build_graph
-from schemas import ExecutionReport, FixReport, Patch, Plan, PlanStep, RevisedPlan, Review
+from graph import (
+    _plan_signature,
+    auto_converge_node,
+    build_graph,
+    make_route_after_review,
+)
+from schemas import (
+    ExecutionReport,
+    FixReport,
+    Issue,
+    Patch,
+    Plan,
+    PlanStep,
+    RevisedPlan,
+    Review,
+)
 
 
 def _plan(version: int = 1) -> Plan:
@@ -24,8 +38,36 @@ def _plan(version: int = 1) -> Plan:
     )
 
 
-def _review(scope: str = "none", approved: bool = True) -> Review:
-    return Review(approved=approved, revision_scope=scope, issues=[], summary="审核结论")
+def _plan_variant(version: int = 2) -> Plan:
+    """内容上确有改动的一版计划（用于验证"有进展才继续收敛"）。"""
+    return Plan(
+        version=version,
+        goal="实现高并发订单扣减",
+        approach="分布式锁 + 幂等表 + 锁超时兜底",
+        steps=[PlanStep(step_id="S1", step="实现扣减", detail="加锁、幂等与超时回滚")],
+        acceptance=["无超卖"],
+        risks=[],
+    )
+
+
+def _blocker_issue() -> Issue:
+    return Issue(
+        severity="blocker",
+        scope="direction",
+        target_step_id=None,
+        problem="核心契约不可行",
+        suggestion="重选技术路径",
+    )
+
+
+def _review(
+    scope: str = "none",
+    approved: bool = True,
+    issues: list[Issue] | None = None,
+) -> Review:
+    return Review(
+        approved=approved, revision_scope=scope, issues=list(issues or []), summary="审核结论"
+    )
 
 
 CFG = {"configurable": {"thread_id": "t"}}
@@ -383,3 +425,150 @@ async def test_state_persists_across_saver_reload(tmp_path):
         assert final["execution"].artifact == "ART"
     finally:
         await conn2.close()
+
+
+# ------------------------------------------------------------ 自动收敛（条件边）
+
+
+def test_route_after_review_converges_on_partial_without_blocker():
+    """partial 且无 blocker、预算够、有进展 → 走自动收敛。"""
+    router = make_route_after_review(max_plan_iterations=4, auto_converge_rounds=1)
+    state = {
+        "review": _review("partial", approved=False),
+        "plan": _plan(version=1),
+        "plan_iterations": 1,
+        "auto_converge": 0,
+    }
+    assert router(state) == "auto_converge"
+
+
+def test_route_after_review_stops_when_blocker_present():
+    """有 blocker 就必须交人：阻塞级问题不能自动消化。"""
+    router = make_route_after_review(max_plan_iterations=4, auto_converge_rounds=1)
+    state = {
+        "review": _review("partial", approved=False, issues=[_blocker_issue()]),
+        "plan": _plan(version=1),
+        "plan_iterations": 1,
+        "auto_converge": 0,
+    }
+    assert router(state) == "human"
+
+
+def test_route_after_review_stops_on_full_scope():
+    """方向级问题（full）必须由人定，不自动收敛。"""
+    router = make_route_after_review(max_plan_iterations=4, auto_converge_rounds=1)
+    state = {
+        "review": _review("full", approved=False),
+        "plan": _plan(version=1),
+        "plan_iterations": 1,
+        "auto_converge": 0,
+    }
+    assert router(state) == "human"
+
+
+def test_route_after_review_respects_round_cap_and_budget():
+    """次数封顶与规划预算耗尽都必须交人，避免自动收敛烧光预算。"""
+    router = make_route_after_review(max_plan_iterations=2, auto_converge_rounds=1)
+    base = {"review": _review("partial", approved=False), "plan": _plan(version=1)}
+    # 已经收敛过 1 轮 → 第 2 次审核交人
+    assert router({**base, "plan_iterations": 1, "auto_converge": 1}) == "human"
+    # 规划预算顶到上限 → 交人
+    assert router({**base, "plan_iterations": 2, "auto_converge": 0}) == "human"
+    # 人工追加过预算时可以再收敛
+    assert (
+        router({**base, "plan_iterations": 2, "auto_converge": 0, "extra_plan_budget": 1})
+        == "auto_converge"
+    )
+
+
+def test_route_after_review_stops_when_plan_unchanged():
+    """规划层没实质改动（内容指纹相同）→ 再收敛也是原地重审，交人。"""
+    router = make_route_after_review(max_plan_iterations=4, auto_converge_rounds=2)
+    plan = _plan(version=2)
+    state = {
+        "review": _review("partial", approved=False),
+        "plan": plan,
+        "plan_iterations": 2,
+        "auto_converge": 1,
+        "auto_converge_signature": _plan_signature(plan),
+    }
+    assert router(state) == "human"
+
+
+def test_route_after_review_disabled_degrades_to_old_behaviour():
+    """auto_converge_rounds=0 时完全退化为旧的"每轮必停审批"。"""
+    router = make_route_after_review(max_plan_iterations=4, auto_converge_rounds=0)
+    state = {
+        "review": _review("partial", approved=False),
+        "plan": _plan(version=1),
+        "plan_iterations": 1,
+        "auto_converge": 0,
+    }
+    assert router(state) == "human"
+
+
+def test_auto_converge_node_only_writes_intent_fields():
+    """收敛节点不调模型、不改计划，只写返工意图。"""
+    plan = _plan(version=3)
+    out = auto_converge_node(
+        {
+            "review": _review("partial", approved=False),
+            "plan": plan,
+            "auto_converge": 0,
+            "human_action": "approve",
+            "human_approved": True,
+        }
+    )
+    assert out["plan_mode"] == "partial"
+    assert out["auto_converge"] == 1
+    assert out["human_action"] == ""
+    assert out["human_approved"] is False
+    assert out["approval_state"] == "auto_converging"
+    assert "plan" not in out
+    assert out["auto_converge_signature"] == _plan_signature(plan)
+
+
+async def test_partial_review_auto_converges_once_then_asks_human():
+    """端到端：第一轮 partial 自动收敛，第二轮审核后落到人工审批。
+
+    全程不需要任何人工 resume，证明条件边确实在两次 review 之间生效；
+    但同时必须停在 human_approval，证明"最终人工审批保留"没有被改掉。
+    """
+    models = FakeModels(
+        gemini=[_plan(version=1), _plan_variant(version=2)],
+        gpt={
+            Review: [_review("partial", approved=False), _review("partial", approved=False)],
+            RevisedPlan: [RevisedPlan(feedback="ok", patches=[], acceptance=["x"])],
+        },
+        deepseek={ExecutionReport: [ExecutionReport(artifact="ART", logs="L", errors="")]},
+    )
+    graph = build_graph(*models.as_tuple(), checkpointer=InMemorySaver())
+
+    result = await graph.ainvoke({"messages": [{"role": "user", "content": "实现扣减"}]}, CFG)
+    assert "__interrupt__" in result
+    assert result["__interrupt__"][0].value["stage"] == "human_approval"
+
+    snapshot = await graph.aget_state(CFG)
+    assert snapshot.next == ("human_approval",)
+    # InMemorySaver 直接存 Pydantic 对象（不经 JSON 序列化），故按属性取值。
+    assert snapshot.values["plan"].version == 2
+    assert snapshot.values["auto_converge"] == 1
+    assert snapshot.values["approval_state"] == "pending"
+
+
+async def test_blocker_review_skips_auto_converge_entirely():
+    """有 blocker 的第一轮直接停人工，不发生任何自动收敛。"""
+    models = FakeModels(
+        gemini=[_plan()],
+        gpt={Review: [_review("partial", approved=False, issues=[_blocker_issue()])]},
+        deepseek={},
+    )
+    graph = build_graph(*models.as_tuple(), checkpointer=InMemorySaver())
+
+    result = await graph.ainvoke({"messages": [{"role": "user", "content": "实现扣减"}]}, CFG)
+    assert "__interrupt__" in result
+    snapshot = await graph.aget_state(CFG)
+    assert snapshot.next == ("human_approval",)
+    assert snapshot.values.get("auto_converge", 0) == 0
+    # 只规划了一次：没有走第二轮 gemini_plan
+    assert models.gemini.call_count == 1

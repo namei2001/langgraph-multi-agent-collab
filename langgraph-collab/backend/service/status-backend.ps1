@@ -72,20 +72,93 @@ if (-not $task) {
         "$code / $hex（$hint）"
     }
     Write-Host "上次结果：$codeText"
-    Write-Host "下次运行：登录时（延迟 30 秒后）"
+    # 触发器不止登录一个：唤醒与解锁时也会拉起，否则休眠唤醒后没人管。
+    # 唤醒用的是电源事件订阅而不是 -AtStartup：boot 触发器在非管理员账户下
+    # 注册会被拒绝（0x80070005），详见 setup-autostart.ps1 里的说明。
+    $kinds = @($task.Triggers | ForEach-Object { $_.CimClass.CimClassName })
+    $parts = @()
+    if ($kinds -contains 'MSFT_TaskLogonTrigger')             { $parts += '登录后 30 秒' }
+    if ($kinds -contains 'MSFT_TaskEventTrigger')             { $parts += '系统唤醒时' }
+    if ($kinds -contains 'MSFT_TaskSessionStateChangeTrigger'){ $parts += '工作站解锁时' }
+    if ($kinds -contains 'MSFT_TaskBootTrigger')              { $parts += '系统启动后 60 秒' }
+    if ($parts.Count -eq 0) { $parts += '（未读到触发器）' }
+    Write-Host ("触发器  ：{0}" -f ($parts -join ' / '))
+}
+
+# ---- 1b. watchdog task ------------------------------------------------------
+Write-Section "看门狗任务"
+$wdName = 'LangGraphCollabWatchdog'
+$wd = Get-ScheduledTask -TaskName $wdName -ErrorAction SilentlyContinue
+if (-not $wd) {
+    Write-Host "未注册（'$wdName' 不存在）：后端挂了要等下次登录/启动/解锁才会恢复" -ForegroundColor Yellow
+    Write-Host "  启用：powershell -NoProfile -ExecutionPolicy Bypass -File `"$ServiceDir\setup-watchdog.ps1`"" -ForegroundColor Yellow
+} else {
+    $wdInfo = Get-ScheduledTaskInfo -TaskName $wdName
+    Write-Host "名称    ：$wdName"
+    Write-Host "状态    ：$($wd.State)"
+    Write-Host "上次运行：$($wdInfo.LastRunTime)"
+    Write-Host "上次结果：$($wdInfo.LastTaskResult)"
+    Write-Host "下次运行：$($wdInfo.NextRunTime)"
+    $statePath = Join-Path $LogDir 'watchdog-state.json'
+    if (Test-Path -LiteralPath $statePath) {
+        try {
+            $s = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $color = if ($s.suspended) { 'Red' } elseif ($s.lastProbeStatus -eq 'healthy') { 'Green' } else { 'Yellow' }
+            Write-Host ("探测状态：{0}（连续失败 {1} 次，退避 {2} 分钟{3}）" -f `
+                $s.lastProbeStatus, $s.consecutiveFailures, $s.backoffMinutes, `
+                $(if ($s.suspended) { '，已熔断挂起' } else { '' })) -ForegroundColor $color
+            if ($s.lastProbeAt) { Write-Host "  探测时间：$($s.lastProbeAt)" }
+        } catch {
+            Write-Host "  watchdog-state.json 解析失败：$($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host "（尚无 watchdog-state.json：看门狗还没跑过一轮）" -ForegroundColor DarkGray
+    }
 }
 
 # ---- 2. port listener -------------------------------------------------------
 Write-Section "端口 $Port"
+$listenerPid = $null
 $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
 if ($conns) {
     foreach ($c in $conns) {
         $proc = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue
         $pname = if ($proc) { $proc.ProcessName } else { 'unknown' }
+        $listenerPid = $c.OwningProcess
+        # python.exe vs pythonw.exe is the difference between "console-bound"
+        # and "survives console teardown" - worth stating explicitly.
         Write-Host "监听中：PID=$($c.OwningProcess) 进程=$pname 地址=$($c.LocalAddress):$Port" -ForegroundColor Green
+        if ($pname -eq 'python') {
+            Write-Host "  -> python.exe 是 CUI 进程，寄生交互式控制台；控制台回收会以 0xC000013A 连带终止它" -ForegroundColor Yellow
+        }
     }
 } else {
     Write-Host "没有进程监听 $Port" -ForegroundColor Yellow
+}
+
+# ---- 2b. pid file -----------------------------------------------------------
+# run-backend.cmd sets BACKEND_PID_FILE before launching, so a pid recorded here
+# is the process that actually runs uvicorn - not an inference from the socket.
+$pidPath = Join-Path $LogDir 'backend.pid'
+Write-Section "pid 文件"
+if (-not (Test-Path -LiteralPath $pidPath)) {
+    Write-Host "（暂无 $pidPath）" -ForegroundColor DarkGray
+} else {
+    $recorded = ''
+    try { $recorded = (Get-Content -LiteralPath $pidPath -ErrorAction Stop | Select-Object -First 1).Trim() } catch { }
+    if (-not $recorded) {
+        Write-Host "文件为空：$pidPath" -ForegroundColor Yellow
+    } else {
+        $alive = Get-Process -Id $recorded -ErrorAction SilentlyContinue
+        if ($alive) {
+            Write-Host "PID=$recorded 进程=$($alive.ProcessName)（存活）"
+        } else {
+            Write-Host "PID=$recorded 进程不存在（上次硬停或异常退出留下的残留文件）" -ForegroundColor Yellow
+        }
+        if ($listenerPid -and "$listenerPid" -ne "$recorded") {
+            Write-Host "  -> 与监听 PID ($listenerPid) 不一致：文件可能是残留，或端口被别的进程占用" -ForegroundColor Yellow
+        }
+    }
 }
 
 # ---- 3. health --------------------------------------------------------------
@@ -110,7 +183,7 @@ try {
 }
 
 # ---- 4. logs ----------------------------------------------------------------
-foreach ($name in @('launcher.log', 'backend.err.log', 'backend.out.log')) {
+foreach ($name in @('lifecycle.jsonl', 'launcher.log', 'backend.err.log', 'watchdog.log', 'backend.out.log')) {
     $path = Join-Path $LogDir $name
     Write-Section "日志 $name"
     if (-not (Test-Path -LiteralPath $path)) {

@@ -2,7 +2,7 @@
 
 > 面向终端用户：本文只讲「怎么用」，不讲内部实现。照着做、照着复制即可。
 >
-> 本插件把一套多模型协作服务包装成 DSH 会话里的 4 个工具。**首轮**流程是
+> 本插件把一套多模型协作服务包装成 DSH 会话里的 5 个工具。**首轮**流程是
 > Gemini 规划 → GPT 审核 → 人工审批，**停在人工审批点等你拍板**；批准后才进入 DeepSeek 执行。
 > 执行结果由 GPT 复核并**按问题归因自动分流**：执行层偏差 → DeepSeek 修复（连续超限自动升级重规划）、
 > 方案层缺陷 → 直接重规划（**跳过审核与审批**，自动返工不打断人）、需求前提缺失 → 人工挂起等你补充。
@@ -118,7 +118,7 @@ service\run-backend.cmd
 
 ## 二、日常使用完整流程
 
-会话里用自然语言即可驱动这四个工具，下面每个步骤都给了**可直接复制的对话话术**。
+会话里用自然语言即可驱动这五个工具，下面每个步骤都给了**可直接复制的对话话术**。
 
 ### 第 1 步：查看或切换模型配置
 
@@ -182,7 +182,7 @@ service\run-backend.cmd
 | `retry` | 判定问题在执行层，绕过规划再执行一次 | `human_escalation` | 可选 `comment` |
 | `retry_more` | 修复耗尽后追加轮次 | `retry_exhausted_interrupt` | `extra_retries`（默认 1） |
 | `execute` | 按当前计划执行，不再追加规划预算 | `plan_budget_interrupt` | 可选 `comment` |
-| `stop` | 终止，按 `force_stop` 结束 | 三个阶段均可用 | — |
+| `stop` | 终止，按 `force_stop` 结束；终态报 `stopped`（非 `done`），计划与门禁保留 | 三个阶段均可用 | — |
 
 `plan_mode` 取值 `partial`（局部调整）/ `full`（推翻技术路径），缺省按动作推断。
 
@@ -197,6 +197,26 @@ service\run-backend.cmd
 > `task-002` 现在挂在 human_escalation，replan，补充前提：验收测试的权威原文我贴在这里……
 
 > `task-001` 修复耗尽了，retry_more，再给 2 轮。
+
+> 把 `task-001` 停掉。
+
+这里有两种"停"，别混用：
+
+| 情况 | 用什么 |
+| --- | --- |
+| 后端正常响应，只是想结束这条线程 | `langgraph_collab_approve` 的 `action=stop` |
+| 上游模型超时 / 网关 502，或审批请求本身 `fetch failed`，`stop` 也可能一起卡住 | **`langgraph_collab_stop`** |
+
+`langgraph_collab_stop` 是纯控制面工具：它只把 `force_stop` 推进线程并释放挂起的断点，
+**不恢复图执行**，所以不会触发任何模型调用，也不受模型超时影响。重复调用是幂等的，
+摘要会回 `already_stopped`、释放掉的节点（`released_from`）和 `model_calls: 0`。
+
+另外，`revise_partial` / `replan_full` / `replan` 提交后，插件会做**有界短轮询**：
+最多只读 `/state` **3 次**（首次立即、之后间隔 800ms），一旦到达人工审批断点、
+产出新计划版本、或离开 `gemini_plan` 就立刻停，并如实写明"查了几次、因为什么停"。
+查满 3 次还没出新结果时，摘要会报 `pending_approval`（尚未出结果），
+不会被读成"已完成"；如果 `/state` 读不通，只试 1 次就停并报"无法核实"，
+**不会重试提交**。
 
 ### 第 4 步：自动执行、沙箱验证与交付
 

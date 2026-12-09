@@ -31,11 +31,16 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from artifact_files import (
+    LAYOUT_FLAT,
+    LAYOUT_PACKAGE_TREE,
     ArtifactError,
     NoCodeArtifact,
     has_test_files,
+    normalize_layout,
     plan_files,
+    safe_relative_path,
 )
+from preflight import CODE_NO_PYTHON, CODE_OK, run_preflight
 from schemas import ExecutionReport, FixReport
 
 # 允许继承给子进程的环境变量（Windows 起进程必需的那几个）
@@ -89,6 +94,17 @@ class SandboxResult:
     collected_files: list[str] = field(default_factory=list)
     # 收集阶段的错误文本（解析失败、语法错误等）；正常时为空
     collect_error: str = ""
+    # 落盘前结构预检的结论码（``preflight.CODE_*``）；没跑预检或预检通过时为空/``ok``。
+    # 上游用它判断"这一轮是被结构问题挡住的"，而不是被 pytest 判失败。
+    preflight_code: str = ""
+    # 本轮预检报出的**全部**阻断错误码（去重排序）。``preflight_code`` 只有主码，
+    # 判断"病种是否缩小"需要整个集合，否则多码退化会被误当成没缩小。
+    preflight_codes: list[str] = field(default_factory=list)
+    # 本轮预检算出的落盘文件清单。阻断时沙箱没有真正写盘，``files`` 是空的，
+    # 上游要判断"产出文件集合有没有变"只能看这份"本来要写什么"。
+    preflight_files: list[str] = field(default_factory=list)
+    # 预检给出的完整说明（含修法建议）；预检通过时为空。
+    preflight_summary: str = ""
 
     @property
     def acceptance_files(self) -> list[str]:
@@ -163,12 +179,15 @@ class Sandbox:
         max_files: int = 50,
         max_bytes: int = 2_000_000,
         python: str | None = None,
+        layout: str = LAYOUT_FLAT,
     ):
         self.base_dir = Path(base_dir)
         self.timeout_seconds = float(timeout_seconds)
         self.max_files = int(max_files)
         self.max_bytes = int(max_bytes)
         self.python = python or sys.executable
+        # 落盘模式在这里就归一化，构造期报错优于等到落盘那一行才炸
+        self.layout = normalize_layout(layout)
 
     # --- 目录与文件 ---------------------------------------------------
 
@@ -211,16 +230,27 @@ class Sandbox:
                 f"产物总大小 {total} 字节超过上限 {self.max_bytes}，拒绝落盘"
             )
 
+        root = workdir.resolve()
         workdir.mkdir(parents=True, exist_ok=True)
         written = []
         for name, code in files.items():
-            target = workdir / name
-            # plan_files 已经做过白名单校验，这里再兜一次：目标必须仍在 workdir 内
+            # plan_files 已按落盘模式校验过：flat 下名字不含分隔符，package_tree
+            # 下是 safe_relative_path 归一出的 "a/b/c.py"。这里再兜一次，且**与
+            # 模式无关**——否则一旦上游传进来的字典不是 plan_files 产的，压平/
+            # 保留的差异就会变成一条绕过路径校验的缝。
+            relative = name if self.layout == LAYOUT_FLAT else safe_relative_path(name)
+            if self.layout == LAYOUT_FLAT and "/" in relative:
+                raise ArtifactError(f"flat 模式下不允许带目录的文件名：{name!r}")
+            target = workdir / relative
+            # 目标必须仍在 workdir 内（resolve 之后比较，符号链接也骗不过去）
             resolved = target.resolve()
-            if workdir.resolve() not in resolved.parents and resolved.parent != workdir.resolve():
+            if root not in resolved.parents and resolved != root and resolved.parent != root:
                 raise ArtifactError(f"文件 {name!r} 解析到了工作目录之外，已拒绝")
+            # package_tree 要按声明层级建目录；flat 下 relative 无分隔符，
+            # parents 为空，这一步是空操作。
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(code, encoding="utf-8", newline="\n")
-            written.append(name)
+            written.append(relative)
         return written
 
     def _collect(self, workdir: Path) -> tuple[list[str], list[str], str]:
@@ -290,8 +320,12 @@ class Sandbox:
         避免给不需要该证据的调用方平白多付一次解释器启动。
         """
         workdir = self.workdir_for(thread_id, round_index)
+        # package_tree 要多收一份非 Python 文件：真实包结构里 ``configs/x.json``
+        # 这类数据文件是测试的输入，只落 .py 会让本来就合规的仓在沙箱里报
+        # "文件不存在"——那不是代码错，是沙箱少写了一个文件。
+        allow_extra = self.layout == LAYOUT_PACKAGE_TREE
         try:
-            files = plan_files(artifact)
+            files = plan_files(artifact, allow_non_python=allow_extra, layout=self.layout)
         except NoCodeArtifact as exc:
             # 纯文字产物：没代码可跑。这不是失败，别让上游推进修复回环。
             return SandboxResult(
@@ -309,6 +343,30 @@ class Sandbox:
                 summary=f"沙箱未能执行：{type(exc).__name__}: {exc}",
                 workdir=str(workdir),
                 skipped=True,
+            )
+
+        # 落盘前的结构预检：包层级压平、本地模块缺失这类问题一旦写进工作目录，
+        # pytest 只会回一句 ModuleNotFoundError，上游复核无法据此判断"是结构没
+        # 落下来"还是"代码写错了"，于是继续派补丁，形成没有新产出的修复空转。
+        # 这里在清理目录之前就给出确定的结构结论，且不动工作目录（上一轮的证据
+        # 原样保留），让调用方按 ``preflight_code`` 直接调头。
+        # 交给预检的是**本轮全部落盘文件**（``plan_files`` 的结果），不是上面那个
+        # ``expected_files``——后者是"需求要求被收集到的验收文件"子集，拿它当文件
+        # 清单会让产物里真实的同目录模块（``ttl_cache.py``）被判成缺失。
+        verdict = run_preflight(
+            artifact, expected_files=files, layout=self.layout, include_non_python=allow_extra
+        )
+        if verdict.blocking:
+            return SandboxResult(
+                ok=False,
+                returncode=-1,
+                summary=verdict.summary(),
+                workdir=str(workdir),
+                skipped=True,
+                preflight_code=verdict.code,
+                preflight_codes=verdict.blocking_codes,
+                preflight_files=list(files),
+                preflight_summary=verdict.summary(),
             )
 
         # 先清旧文件再落盘：同一个 round 目录会被"换一版方案"复用（iterations 归零），
@@ -507,6 +565,7 @@ def build_sandbox(cfg: dict | None = None) -> Sandbox | None:
         max_files=conf.get("max_files", 50),
         max_bytes=conf.get("max_bytes", 2_000_000),
         python=conf.get("python") or None,
+        layout=conf.get("layout") or LAYOUT_FLAT,
     )
 
 

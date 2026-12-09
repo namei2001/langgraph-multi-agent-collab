@@ -23,6 +23,8 @@ from typing import Any, Sequence
 from langchain_core.messages import HumanMessage
 from pydantic import ValidationError
 
+import usage_reporter
+
 try:  # pydantic v2 一定在，这里只是让类型注解在静态检查下更精确
     from pydantic import BaseModel
 except ImportError:  # pragma: no cover
@@ -75,6 +77,8 @@ def schema_instructions(schema: Any) -> str:
         "该 JSON 对象必须是响应里最后一段内容。\n"
         "不要用 markdown 代码围栏包裹 JSON，不要输出 JSON 之外的额外说明或结尾语。\n"
         "字段名、类型、枚举值必须严格照做；可选字段可以省略，但不要自创字段。\n"
+        "特别地：不要用项目符号、编号列表或自然语言描述“我打算怎么做/我做了什么”；"
+        "这些内容只能作为 JSON 字段的值出现在 JSON 里面。\n"
         "JSON Schema 如下：\n"
         f"{json_schema}\n"
     )
@@ -275,8 +279,18 @@ def parse_structured(
         raise StructuredOutputError(schema, text, f"{exc}{suffix}") from exc
 
     if not candidates:
+        hint = ""
+        if cleaned.strip():
+            # 正文有内容却一个 JSON 对象都没有：这是"退化成自然语言"的形态，
+            # 与被 max_tokens 截断（diagnostics 里会写 length）是两回事。
+            # 提示必须分开给，否则排查时会去调 max_tokens 而实际问题在提示词。
+            hint = (
+                "；正文有内容但没有 JSON 对象，"
+                "通常是退化成自然语言描述（步骤清单/说明文字）。"
+                "请检查该节点的 system 提示词是否明确要求按 Schema 输出 JSON"
+            )
         raise StructuredOutputError(
-            schema, text, f"响应为空，找不到任何 JSON 对象{suffix}"
+            schema, text, f"响应为空，找不到任何 JSON 对象{suffix}{hint}"
         )
 
     if not allow_inner:
@@ -315,27 +329,141 @@ def _augment(messages: Sequence[Any], schema: Any) -> list[Any]:
     return list(messages[:-1]) + [HumanMessage(content=merged)]
 
 
-def invoke_structured(model: Any, schema: Any, messages: Sequence[Any]) -> Any:
+def _new_call_id() -> str:
+    return usage_reporter.new_call_id()
+
+
+def _now_ms() -> int:
+    return usage_reporter.now_ms()
+
+
+def _report_usage(
+    *,
+    model: Any,
+    call_id: str,
+    started_ms: int,
+    message: Any = None,
+    error: BaseException | None = None,
+    session: str | None = None,
+) -> None:
+    """把一次调用的用量交给上报器（只写本地队列，不阻塞、不抛异常）。
+
+    解析失败但响应确实带回了用量时，``message`` 仍然非空，用量会被如实记录；
+    连接超时这类根本没有响应的失败，用量记为 ``unknown``——不是 0，因为 0 会
+    在费用页显示成"这次没花钱"。
+
+    ``session`` 是发起这次调用的 thread_id。它由调用方在真正知道线程身份的地方
+    传进来，这里不做任何推断：拿不到就保持 None（落盘为 null），而不是用时间
+    顺序或进程状态猜一个看起来像真的值。
+    """
+    try:
+        usage_reporter.get_reporter().report(
+            model=model,
+            call_id=call_id,
+            started_ms=started_ms,
+            message=message,
+            error=error,
+            session=session,
+        )
+    except Exception:
+        # 记账是旁路：它坏了不能影响模型调用的结果。
+        pass
+
+
+def _repair_prompt(schema: Any, exc: "StructuredOutputError") -> str:
+    """解析失败后追加给模型的纠正指令。
+
+    只描述"哪里不对 + 现在要什么"，不重述原始任务：重述会让上下文变长，
+    而这里要修的是**格式**，不是内容。失败原因截断到 400 字符，避免把一大段
+    Pydantic 校验细节整块塞回去。
+    """
+    reason = (exc.reason or "").strip()
+    if len(reason) > 400:
+        reason = reason[:400] + "…(截断)"
+    return (
+        "【上一次输出没有通过解析】\n"
+        f"原因：{reason or '响应里找不到合法的 JSON 对象'}\n\n"
+        "请重新输出一遍完整结果：只输出一个 JSON 对象，字段严格符合上面给出的 "
+        f"{getattr(schema, '__name__', schema)} Schema。\n"
+        "不要重复解释、不要输出步骤清单或自然语言总结；"
+        "需要写进报告的内容请放进对应字段的值里。"
+    )
+
+
+def invoke_structured(
+    model: Any,
+    schema: Any,
+    messages: Sequence[Any],
+    thread_id: str | None = None,
+    repair_attempts: int = 0,
+) -> Any:
     """让模型产出 ``schema`` 实例。
 
     优先走"纯文本 + 提示词约束 + 本地解析"这条路（与思考模式兼容）。
     只有模型对象不提供普通 ``invoke``（例如既有测试里的极简假模型）时，
     才回退到 ``with_structured_output``——那条路依赖 tool_choice，对开启了
     思考模式的 DeepSeek 官方模型不可用，所以不能作为主路径。
+
+    这里是全后端唯一的模型调用汇聚点，所以用量采集也放在这里：call_id 在真正
+    发起调用**之前**分配，正常返回、解析失败、抛异常共用同一个出口和同一个
+    call_id——一次逻辑调用只会记一条账。上报本身不发起网络请求（只写本地
+    outbox），也不会因为记账失败而影响返回值。
+
+    ``thread_id`` 只用于账本的 ``session`` 归属，可选且必须显式传入：图节点知道
+    自己在哪个线程里跑，本函数不知道。缺省为 None 时记为 null——这比猜一个值
+    诚实，也保证既有调用方与测试不受影响。
+
+    ``repair_attempts`` 是"格式没对上时再要一次"的次数，默认 0（不重试），
+    因此既有调用方行为不变。只对 :class:`StructuredOutputError` 生效——模型
+    已经把话说完但没给 JSON、或 JSON 字段不合 Schema，重问一次有可能救回来；
+    而网络错误、超时、鉴权失败重问一遍只是把同样的失败再花一次钱，所以那些
+    异常直接抛出，不进重试。每次重试都是**真实的第二次请求**，因此各自分配
+    call_id、各自记一条账，不会被合并成一次。
     """
     plain_invoke = getattr(model, "invoke", None)
     if callable(plain_invoke):
-        response = plain_invoke(_augment(messages, schema))
-        finish = message_finish_reason(response)
-        # 只有确认"没被 max_tokens 截断"才允许去内层找对象，否则半截响应
-        # 里的内层片段会被当成完整结果，比直接报错更危险。
-        complete = finish.lower() in _COMPLETE_FINISH_REASONS
-        return parse_structured(
-            message_text(response),
-            schema,
-            diagnostics=message_diagnostics(response),
-            allow_inner=complete,
-        )
+        attempts = 1 + max(0, int(repair_attempts))
+        prompt = _augment(messages, schema)
+        last_error: StructuredOutputError | None = None
+        for attempt in range(attempts):
+            call_id = _new_call_id()
+            started_ms = _now_ms()
+            response = None
+            failure: BaseException | None = None
+            try:
+                response = plain_invoke(prompt)
+                finish = message_finish_reason(response)
+                # 只有确认"没被 max_tokens 截断"才允许去内层找对象，否则半截响应
+                # 里的内层片段会被当成完整结果，比直接报错更危险。
+                complete = finish.lower() in _COMPLETE_FINISH_REASONS
+                return parse_structured(
+                    message_text(response),
+                    schema,
+                    diagnostics=message_diagnostics(response),
+                    allow_inner=complete,
+                )
+            except StructuredOutputError as exc:
+                failure = exc
+                last_error = exc
+                if attempt + 1 >= attempts:
+                    raise
+                # 下一轮在已有提示词后面追加纠正指令，保留原有的 Schema 说明。
+                prompt = list(prompt) + [HumanMessage(content=_repair_prompt(schema, exc))]
+            except BaseException as exc:  # 记录后再原样抛出，绝不吞掉
+                failure = exc
+                raise
+            finally:
+                _report_usage(
+                    model=model,
+                    call_id=call_id,
+                    started_ms=started_ms,
+                    message=response,
+                    error=failure,
+                    session=thread_id,
+                )
+        # 循环正常结束只有一种可能：尝试次数用尽且最后一次没有进入 except。
+        assert last_error is not None
+        raise last_error
 
     structured = getattr(model, "with_structured_output", None)
     if not callable(structured):
