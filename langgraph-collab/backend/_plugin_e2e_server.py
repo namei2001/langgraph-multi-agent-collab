@@ -181,7 +181,7 @@ server.app.state.model_factory = model_factory
 async def _e2e_reset(request: Request):
     """仅测试进程暴露：重建一套全新假模型，让 e2e 脚本可重复运行。"""
     server._remount_graph(request)
-    server.PENDING.clear()
+    server._reset_thread_state()
     return {"status": "reset", "scenario": SCENARIO}
 
 if __name__ == "__main__":

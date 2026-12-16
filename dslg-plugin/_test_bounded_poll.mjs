@@ -64,8 +64,13 @@ async function runApprove({ action = 'revise_partial', routes }) {
   }
 }
 
-/** 一次 /state 返回：控制在 gemini_plan 或人工断点，并给出计划版本。 */
-function stateJson({ stage = 'running', next = ['gemini_plan'], version = 2, summary = '' } = {}) {
+/**
+ * 一次 /state 返回：控制在 gemini_plan 或人工断点，并给出计划版本。
+ *
+ * `running` 对应后端 `/state` 的 `thread_busy` 视图：为 true 时说明还有请求在
+ * 驱动这张图，此刻的 `next` 只是接缝，不能当作"已经离开规划阶段"。
+ */
+function stateJson({ stage = 'running', next = ['gemini_plan'], version = 2, summary = '', running = false } = {}) {
   return {
     status: 'ok',
     values: {
@@ -75,6 +80,7 @@ function stateJson({ stage = 'running', next = ['gemini_plan'], version = 2, sum
     },
     next,
     approval_stage: stage,
+    running,
   }
 }
 
@@ -293,6 +299,86 @@ const check = (name, ok, detail) => {
     '明确的 HTTP 错误不触发核查',
     calls.length === 1 && result.ok === false && String(result.summary).includes('后端返回 500'),
     `calls=${calls.length}, status=${result.status}`,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 场景 10：分阶段恢复 —— 读到的接缝落在 gpt_review 且还在 running
+// ---------------------------------------------------------------------------
+// 这正是 approve 超时后最容易被误报的情形：重新规划会让图从 gemini_plan 走到
+// gpt_review / human_approval，如果把这些中间接缝读成"已经离开规划阶段"，就会
+// 在计划其实正在成形时报一句"已离开 gemini_plan"。
+{
+  const { result, calls } = await runApprove({
+    routes: [
+      { json: stateJson({ version: 2 }) },
+      { json: approveJson() },
+      { json: stateJson({ stage: 'unknown', next: ['gpt_review'], version: 2, running: true }) },
+      { json: stateJson({ stage: 'awaiting_human', next: ['human_approval'], version: 3 }) },
+    ],
+  })
+  const pollGets = calls.filter((c) => c.method === 'GET').length - 1
+  check(
+    'running 且在规划链上时不误判为离开规划阶段',
+    pollGets === 2 && String(result.summary).includes('已到达人工审批断点'),
+    `提交后 GET=${pollGets}, 停止原因=${String(result.summary).split('\n').find((l) => l.includes('停止原因'))}`,
+  )
+  check(
+    '分阶段恢复仍受同一个上限约束',
+    String(result.summary).includes('只读核查 /state 2 次（上限 3 次）'),
+    String(result.summary).split('\n').find((l) => l.includes('只读核查 /state')),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 场景 11：停在规划链的其它节点（无请求在跑）也不算离开
+// ---------------------------------------------------------------------------
+{
+  const { result, calls } = await runApprove({
+    routes: [
+      { json: stateJson({ version: 2 }) },
+      { json: approveJson() },
+      { json: stateJson({ stage: 'unknown', next: ['gpt_review'], version: 2 }) },
+      { json: stateJson({ stage: 'unknown', next: ['deepseek_execute'], version: 2 }) },
+    ],
+  })
+  const pollGets = calls.filter((c) => c.method === 'GET').length - 1
+  check(
+    '停在 gpt_review 继续读，走到 deepseek_execute 才停',
+    pollGets === 2 && String(result.summary).includes('已离开 gemini_plan 阶段'),
+    `提交后 GET=${pollGets}`,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 场景 12：查满时如实说"仍停留在规划阶段"，不谎称还在 gemini_plan
+// ---------------------------------------------------------------------------
+{
+  const { result, calls } = await runApprove({
+    routes: [
+      { json: stateJson({ version: 2 }) },
+      { json: approveJson() },
+      { json: stateJson({ stage: 'unknown', next: ['gpt_review'], version: 2, running: true }) },
+      { json: stateJson({ stage: 'unknown', next: ['gpt_review'], version: 2, running: true }) },
+      { json: stateJson({ stage: 'unknown', next: ['gpt_review'], version: 2, running: true }) },
+    ],
+  })
+  const pollGets = calls.filter((c) => c.method === 'GET').length - 1
+  check(
+    '查满 3 次严格停下',
+    pollGets === 3,
+    `提交后 GET=${pollGets}`,
+  )
+  check(
+    '查满文案与实际快照一致（规划阶段，不是 gemini_plan）',
+    String(result.summary).includes('已查满 3 次仍停留在规划阶段') &&
+      !String(result.summary).includes('仍停在 gemini_plan'),
+    String(result.summary).split('\n').find((l) => l.includes('停止原因')),
+  )
+  check(
+    '查满仍降级为 pending_approval',
+    result.status === 'pending_approval',
+    `status=${result.status}`,
   )
 }
 

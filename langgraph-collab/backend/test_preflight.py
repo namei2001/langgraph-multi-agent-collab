@@ -437,13 +437,13 @@ def _blocked_state(*, stall: int, code: str = CODE_FLAT_PACKAGE, previous_code: 
 
 
 def test_first_preflight_hit_overrides_model_pass_verdict():
-    """模型自评 PASS 也压不住结构预检：本轮必须改判 FAIL 并给结构修法。"""
-    models = FakeModels(gpt={RevisedPlan: [RevisedPlan(feedback="我觉得没问题", patches=[], acceptance=["x"])]})
+    """结构预检一拦，本轮结论就是确定的：不发模型调用，直接改判 FAIL 并给结构修法。"""
+    models = FakeModels(gpt={})  # 空队列：真被调用就会抛 AssertionError
     node = make_gpt_refine_node(models.gpt, preflight_stall_limit=2)
 
     out = node(_blocked_state(stall=0))
 
-    assert models.gpt.call_count == 1, "未达阈值时仍要跑一次模型复核"
+    assert models.gpt.call_count == 0, "预检已给结论，不必再问模型"
     revised = out["revised_plan"]
     assert revised.status == "FAIL"
     assert revised.route_to == "DEEPSEEK"
@@ -482,12 +482,12 @@ def test_exhausted_path_does_not_touch_execution_error_counter():
 
 def test_changed_error_code_gets_another_chance():
     """换了错误码说明产物的结构真的动过，重新给一轮修正机会。"""
-    models = FakeModels(gpt={RevisedPlan: [RevisedPlan(feedback="", patches=[], acceptance=["x"])]})
+    models = FakeModels(gpt={})
     node = make_gpt_refine_node(models.gpt, preflight_stall_limit=2)
 
     out = node(_blocked_state(stall=3, code=CODE_MISSING_MODULE, previous_code=CODE_FLAT_PACKAGE))
 
-    assert models.gpt.call_count == 1
+    assert models.gpt.call_count == 0, "换码也要按预检结论早退，不烧模型调用"
     assert out["preflight_stall"] == 1
     assert out["revised_plan"].route_to == "DEEPSEEK"
     assert out["preflight_code"] == CODE_MISSING_MODULE
@@ -508,23 +508,23 @@ def test_preflight_pass_keeps_model_verdict_and_clears_stall():
 
 
 def test_two_rounds_of_same_structure_defect_escalate_without_spinning():
-    """端到端："同一结构缺陷"最多空转 1 轮，第 2 轮必须交人工。
+    """端到端："同一结构缺陷"最多空转 1 轮，第 2 轮必须交人工，两轮都不发模型调用。
 
     这正是改造前的问题现场：``gpt_refine`` → ``deepseek_fix`` 反复原地打转，
     每一轮都发一次模型调用却没有任何新产出。
     """
-    models = FakeModels(gpt={RevisedPlan: [RevisedPlan(feedback="我改了 import", patches=[], acceptance=["x"])]})
+    models = FakeModels(gpt={})
     node = make_gpt_refine_node(models.gpt, preflight_stall_limit=2)
 
     first = node(_blocked_state(stall=0))
     assert first["revised_plan"].route_to == "DEEPSEEK"
-    assert models.gpt.call_count == 1
+    assert models.gpt.call_count == 0
 
     # 第二轮：执行层"改过了"，沙箱复跑仍是同一个错误码
     second_state = _blocked_state(stall=first["preflight_stall"])
     second = node(second_state)
 
-    assert models.gpt.call_count == 1, "第二轮不该再有模型调用"
+    assert models.gpt.call_count == 0, "两轮都不该有模型调用"
     assert second["revised_plan"].route_to == "HUMAN"
     assert second["revised_plan"].error_type == "AMBIGUOUS_INPUT"
 

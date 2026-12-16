@@ -98,6 +98,12 @@ def _entry_lines(indent: int, key: str, value, comment: str = "") -> list[str]:
     单行拼接嵌套结构会得到 ``extra_body: "{'thinking': ...}"`` 这种字符串，
     YAML 重新解析时它只是个字符串而不是映射——那会静默改变配置的语义。
     """
+    if isinstance(value, dict) and not value:
+        # 空映射必须渲染成 ``{}``：走 yaml.safe_dump 会得到 ``key: {}`` 之外的
+        # 多行形态，走 _format_scalar 又会变成字符串 "{}"，两种都不是映射。
+        return [" " * indent + f"{key}: {{}}{comment}"]
+    if isinstance(value, list) and not value:
+        return [" " * indent + f"{key}: []{comment}"]
     if isinstance(value, (dict, list)) and value:
         dumped = yaml.safe_dump(
             {key: value}, allow_unicode=True, sort_keys=False, default_flow_style=False

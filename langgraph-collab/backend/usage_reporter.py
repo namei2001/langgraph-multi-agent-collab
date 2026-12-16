@@ -67,10 +67,18 @@ VALID_ROLES = ("gemini", "gpt", "deepseek")
 
 
 def data_dir() -> Path:
-    """追踪器数据目录（可用 ``DSH_USAGE_DIR`` 覆盖，便于测试隔离）。"""
+    """追踪器数据目录。
+
+    解析顺序：``DSH_USAGE_DIR``（测试隔离用的绝对覆盖）→ ``DSH_PROFILE_DIR``
+    （DSH 配置目录，本机部署可能不是默认位置）→ 默认 ``~/.deepseek-harness``。
+    三者都落在 ``api-usage-tracker`` 子目录下，与插件侧写端保持一致。
+    """
     override = os.environ.get("DSH_USAGE_DIR")
     if override:
         return Path(override)
+    profile = os.environ.get("DSH_PROFILE_DIR")
+    if profile:
+        return Path(profile) / "api-usage-tracker"
     return DEFAULT_DATA_DIR
 
 
@@ -560,6 +568,18 @@ def get_reporter() -> Reporter:
         return _REPORTER
 
 
+def peek_reporter() -> Reporter | None:
+    """已创建的单例；没创建过返回 ``None``（不会顺手造一个出来）。
+
+    退出路径要用这个：进程正常退出时若还没有 reporter，不该为了"排空"去
+    新建一个 outbox 目录 + 发送线程——那既没有意义，又会在只跑测试、从不
+    调模型的进程里留下副作用。
+    """
+    global _REPORTER
+    with _REPORTER_LOCK:
+        return _REPORTER
+
+
 def reset_reporter(reporter: Reporter | None = None) -> Reporter | None:
     """替换单例（测试用）。返回旧实例。"""
     global _REPORTER
@@ -598,5 +618,6 @@ __all__ = [
     "new_call_id",
     "normalize_usage",
     "now_ms",
+    "peek_reporter",
     "reset_reporter",
 ]

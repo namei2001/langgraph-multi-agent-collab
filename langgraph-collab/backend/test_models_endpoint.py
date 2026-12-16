@@ -100,7 +100,7 @@ async def app_client(tmp_path, monkeypatch, factory=None):
 
     if factory is not None:
         server.app.state.model_factory = factory
-    server.PENDING.clear()
+    server._reset_thread_state()
     try:
         async with server.app.router.lifespan_context(server.app):
             transport = httpx.ASGITransport(app=server.app)
@@ -108,7 +108,7 @@ async def app_client(tmp_path, monkeypatch, factory=None):
                 yield c
     finally:
         _drop_state_attr("model_factory")
-        server.PENDING.clear()
+        server._reset_thread_state()
 
 
 @pytest.fixture
@@ -280,6 +280,55 @@ async def test_patch_low_max_tokens_warns_about_reasoning_budget(client):
     warnings = " ".join(r.json()["warnings"])
     assert "max_tokens=1024" in warnings
     assert "推理" in warnings
+
+
+@pytest.mark.parametrize(
+    "payload,field,expect",
+    [
+        ({"reasoning_effort": "medium"}, "reasoning_effort", "medium"),
+        ({"disable_thinking": True}, "disable_thinking", True),
+        ({"request_timeout": 180.5}, "request_timeout", 180.5),
+    ],
+)
+async def test_patch_supports_thinking_and_timeout_fields(client, payload, field, expect):
+    """思考控制与单次请求超时三个字段都要能改、落盘并回读。
+
+    ``reasoning_effort`` / ``disable_thinking`` 经 ``graph._extra_body`` 透传进
+    请求体，``request_timeout`` 单独放宽某个角色的慢调用（规划角色实测要 300 秒）。
+    """
+    c, _, config_file = client
+    r = await c.patch("/config/models", json={"role": "gpt", **payload})
+    assert r.status_code == 200, r.text
+    assert r.json()["models"]["roles"]["gpt"][field] == expect
+    assert _disk_models(config_file)["gpt"][field] == expect
+    # 改完要对下一个任务生效，不能只是回了句话
+    assert server.app.state.graph is not None
+
+
+async def test_patch_rejects_out_of_range_request_timeout(client):
+    c, factory, config_file = client
+    before = config_file.read_text(encoding="utf-8")
+    for value in (0, -1, 3601):
+        r = await c.patch("/config/models", json={"role": "gpt", "request_timeout": value})
+        assert r.status_code == 422, r.text
+    assert config_file.read_text(encoding="utf-8") == before
+    assert len(factory.cfgs) == 1
+
+
+async def test_patch_rejects_unknown_reasoning_effort(client):
+    c, _, _ = client
+    r = await c.patch("/config/models", json={"role": "gpt", "reasoning_effort": "extreme"})
+    assert r.status_code == 422
+
+
+async def test_describe_models_exposes_request_timeout_and_thinking(client):
+    """GET 必须回读这两个新字段，插件才能对齐显示。"""
+    c, _, _ = client
+    body = (await c.get("/config/models")).json()
+    gemini = body["roles"]["gemini"]
+    assert gemini["request_timeout"] == pytest.approx(300)
+    assert gemini["reasoning_effort"] is None
+    assert gemini["disable_thinking"] is False
 
 
 async def test_patch_missing_key_env_degrades_only_that_role(config_file, tmp_path, monkeypatch):

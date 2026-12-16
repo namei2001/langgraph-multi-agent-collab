@@ -39,6 +39,7 @@ from graph import (
 from config_store import ConfigPatchError, apply_model_patch, config_path
 from sandbox import build_sandbox
 from schemas import ExecutionReport, FixReport
+import usage_reporter
 
 # 状态里会被持久化的 Pydantic 模型必须登记，否则严格模式下反序列化被拒。
 SCHEMAS_ALLOWLIST = [
@@ -52,8 +53,18 @@ SCHEMAS_ALLOWLIST = [
     ("schemas", "FixReport"),
 ]
 
-# 待审批载荷：thread_id -> interrupt payload。仅用于同步端点回显上下文。
-PENDING: dict[str, dict] = {}
+# 人工断点集合：图停在这些节点上时，`next` 非空代表"等人拍板"，`/approve` 与
+# `/resume-workflow` 才允许 resume。不在这个集合里的节点（例如 `gpt_review`、
+# `deepseek_execute`）停在 `next` 里说明上一轮调用中途结束了，那是"恢复重跑"
+# 而不是"审批"，两件事不能互相假装。
+HUMAN_INTERRUPT_NODES = frozenset(
+    {
+        "human_approval",
+        "plan_budget_interrupt",
+        "human_escalation",
+        "retry_exhausted_interrupt",
+    }
+)
 
 
 # ---------------------------------------------------------------- 请求模型
@@ -118,6 +129,15 @@ class StartRequest(BaseModel):
     message: str = Field(min_length=1)
 
 
+class RetryRequest(BaseModel):
+    """``/retry`` 的请求体：``message`` 不参与执行，仅作为可选排查备注。"""
+
+    thread_id: str = Field(min_length=1, description="要恢复重跑的线程标识")
+    message: str = Field(
+        default="", description="可选的排查备注，不参与执行，也不写进图状态"
+    )
+
+
 class ResumeRequest(BaseModel):
     thread_id: str = Field(min_length=1)
     resume: dict[str, Any]
@@ -146,6 +166,14 @@ class ModelPatchRequest(BaseModel):
     api_key_env: Optional[str] = Field(default=None, max_length=100)
     temperature: Optional[float] = Field(default=None, ge=0, le=2)
     max_tokens: Optional[int] = Field(default=None, ge=1, le=1_000_000)
+    # 推理模型的两条思考控制开关：``reasoning_effort`` 压缩思考量（不禁用思考），
+    # ``disable_thinking`` 彻底关掉思考（只在需要走 tool_choice 的回退路径时才该开）。
+    # 两者都经 graph._extra_body 透传进请求体，见该函数的说明。
+    reasoning_effort: Optional[Literal["low", "medium", "high"]] = None
+    disable_thinking: Optional[bool] = None
+    # 单次请求的超时（秒）。长正文输出的角色（例如规划）需要单独放宽；
+    # 不设则按 graph.DEFAULT_REQUEST_TIMEOUT。
+    request_timeout: Optional[float] = Field(default=None, gt=0, le=3600)
 
 
 # ---------------------------------------------------------------- 序列化
@@ -274,9 +302,13 @@ def _format_done_response(result: dict) -> dict:
 
 
 def _pending_response(thread_id: str, payloads: list[dict], gates: dict | None = None) -> dict:
-    """中断态响应，并把载荷登记到 PENDING 便于后续查询上下文。"""
+    """中断态响应。
+
+    载荷只在这个响应里回显；"这条线程还在等人工"的权威来源是 checkpointer 里
+    的 ``next``（见 ``/state``），不在这里另存一份内存副本——进程重启或那一轮
+    走的是 SSE，内存副本就和 checkpoint 对不上了。
+    """
     payload = payloads[0] if payloads else {}
-    PENDING[thread_id] = payload
     body = {
         "status": "pending_approval",
         "thread_id": thread_id,
@@ -332,6 +364,147 @@ async def _run_graph_protected(awaitable):
         raise
 
 
+# ---------------------------------------------------------------- 线程执行锁
+#
+# 为什么需要 per-thread 锁：一个 thread_id 的 checkpoint 是共享的，两条请求
+# 同时对同一线程跑图（例如客户端超时重发 approve、或 approve 还没返回又来了
+# 一次 submit）会各自从同一 checkpoint 出发，互相覆盖对方的状态写入。
+# 这里按 thread_id 串行化"真正驱动图执行"的端点：/submit、/approve、
+# /stream-workflow、/resume-workflow。
+#
+# /stop 刻意不在这把锁里：它只做一次 aupdate_state 控制面写入，不驱动图。
+# 若把 /stop 也挡在锁外拿不到锁就 409，上游超时链路下"停不下来"的问题会复现
+# ——那正是这条路径要解决的事。
+
+_THREAD_LOCKS: dict[str, asyncio.Lock] = {}
+#: 当前正在驱动图执行的 thread_id 集合。锁对象本身能判 locked()，但流式端点
+#: 在生成器里持锁，用集合能让 /stop 与 /state 只读地判断"这条线程还在跑"。
+ACTIVE_THREADS: set[str] = set()
+#: thread_id -> 本次持有者的令牌。释放时核对令牌，避免"重复释放把下一位持有者
+#: 的锁放掉"（生成器的 finally 与异常路径可能各跑一次）。
+_THREAD_OWNERS: dict[str, object] = {}
+
+
+class ThreadBusy(RuntimeError):
+    """该 thread_id 正在被另一条请求驱动执行（持锁中）。"""
+
+
+#: 串行化 ``PATCH /config/models`` 的"写回 config.yaml + 重建图"。它不按
+#: thread_id 分，因为配置只有一份：两条 PATCH 同时进来会互相踩文件与
+#: ``app.state.graph``。
+_CONFIG_PATCH_LOCK = asyncio.Lock()
+
+
+def _thread_lock(thread_id: str) -> asyncio.Lock:
+    lock = _THREAD_LOCKS.get(thread_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _THREAD_LOCKS[thread_id] = lock
+    return lock
+
+
+def thread_busy(thread_id: str) -> bool:
+    """该线程是否正在执行（只读判断，供 /stop 与 /state 报告用）。"""
+    if thread_id in ACTIVE_THREADS:
+        return True
+    lock = _THREAD_LOCKS.get(thread_id)
+    return bool(lock is not None and lock.locked())
+
+
+async def _hold_thread(thread_id: str) -> object | None:
+    """尝试独占一条线程的执行权；已被占用返回 None（不做任何等待）。
+
+    "立即 409"是硬要求：调用方等一把被别人持有的锁，等于让一次重复请求
+    挂在上游调用后面排队，而那正是要避免的重复执行。
+
+    锁未被占用时 ``await lock.acquire()`` 直接返回、不让出事件循环，所以
+    "检查—占用"之间没有别的请求能插进来。
+    """
+    lock = _thread_lock(thread_id)
+    if lock.locked() or thread_id in ACTIVE_THREADS:
+        return None
+    await lock.acquire()
+    token = object()
+    _THREAD_OWNERS[thread_id] = token
+    ACTIVE_THREADS.add(thread_id)
+    return token
+
+
+def _release_thread(thread_id: str, token: object | None = None) -> None:
+    """释放执行权。给了 ``token`` 时只在它仍是当前持有者时才放。"""
+    if token is not None and _THREAD_OWNERS.get(thread_id) is not token:
+        return
+    _THREAD_OWNERS.pop(thread_id, None)
+    ACTIVE_THREADS.discard(thread_id)
+    lock = _THREAD_LOCKS.pop(thread_id, None)
+    if lock is not None and lock.locked():
+        lock.release()
+
+
+@asynccontextmanager
+async def _thread_execution(thread_id: str):
+    """独占一条线程的执行权；被占用时抛 :class:`ThreadBusy`。"""
+    token = await _hold_thread(thread_id)
+    if token is None:
+        raise ThreadBusy(thread_id)
+    try:
+        yield
+    finally:
+        _release_thread(thread_id, token)
+
+
+def _reset_thread_state() -> None:
+    """把线程执行锁状态清空（仅供测试隔离用）。
+
+    锁表是模块级全局的：上一条用例若在异常路径上漏了释放，下一条用例的
+    ``/submit`` 会莫名其妙收到 409，排查起来完全不指向真实原因。整表清空
+    而不是逐个 release，是因为表里可能残留未释放的持有者记录。
+    """
+    _THREAD_LOCKS.clear()
+    ACTIVE_THREADS.clear()
+    _THREAD_OWNERS.clear()
+
+
+async def _guarded_stream(thread_id: str, frames):
+    """持锁迭代 SSE 帧，任何出口（含客户端断开）都释放执行权。
+
+    锁在生成器真正开始迭代时才取：``StreamingResponse`` 可能还没被消费就结束，
+    在端点里先取锁会让那条路径把锁带走。
+    """
+    token = await _hold_thread(thread_id)
+    if token is None:
+        # 端点已做过一次"是否被占用"的预检，这里只剩极窄的竞争窗口；
+        # 如实推一个 error 帧，而不是静默让两条执行并存。
+        payload = json.dumps(
+            {"message": f"thread_id={thread_id} 正在执行中，已拒绝重复驱动", "type": "ThreadBusy"},
+            ensure_ascii=False,
+        )
+        yield f"event: error\ndata: {payload}\n\n"
+        return
+    try:
+        async for frame in frames:
+            yield frame
+    finally:
+        _release_thread(thread_id, token)
+
+
+def _thread_busy_response(thread_id: str) -> JSONResponse:
+    """线程正在执行时统一的 409 响应。"""
+    return JSONResponse(
+        status_code=409,
+        content={
+            "status": "error",
+            "code": "thread_busy",
+            "thread_id": thread_id,
+            "detail": (
+                f"thread_id={thread_id} 正在执行中（上一轮请求还在驱动图，或客户端已超时"
+                "但服务端仍在跑）。请先用 GET /state/{thread_id} 查看进展；"
+                "要终止请调用 POST /stop（它不排队、不触达模型）"
+            ),
+        },
+    )
+
+
 # ---------------------------------------------------------------- 应用装配
 
 
@@ -371,6 +544,8 @@ def _build_postgres_checkpointer():
     )
 
     async def _create():
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
         pool = AsyncConnectionPool(
             conninfo=dsn,
             max_size=int(os.getenv("DB_POOL_MAX_SIZE", "10")),
@@ -379,7 +554,10 @@ def _build_postgres_checkpointer():
         )
         await pool.open()
         await pool.wait()
-        saver = AsyncPostgresSaver(pool)
+        # 与 sqlite 分支一致的类型白名单：状态里的 Pydantic 模型经 msgpack
+        # 反序列化，不登记在严格模式下会被拒（见模块 docstring 第 3 条）。
+        serde = JsonPlusSerializer(allowed_msgpack_modules=SCHEMAS_ALLOWLIST)
+        saver = AsyncPostgresSaver(pool, serde=serde)
         await saver.setup()
 
         async def _close():
@@ -428,6 +606,7 @@ async def lifespan(app: FastAPI):
         try:
             yield
         finally:
+            _shutdown_usage_reporter()
             await close()
     else:
         sqlite_path = os.getenv("SQLITE_PATH", "./checkpoints.db")
@@ -438,7 +617,32 @@ async def lifespan(app: FastAPI):
         try:
             yield
         finally:
+            _shutdown_usage_reporter()
             await close()
+
+
+def _shutdown_usage_reporter(timeout: float = 2.0) -> None:
+    """退出前尽力把待投递用量排空，然后停掉发送线程。
+
+    为什么要在 lifespan 收尾做：outbox 里的记录只有投递成功才会删除，
+    发送线程是 daemon——进程一退，队列里那些还没投递成功的记录要等下次启动
+    才被重投。这里先同步冲一轮（有 endpoint 时通常一轮就清空），再停线程，
+    把"进程正常退出"这一种情况从"要等下次启动"里摘出来。
+
+    任何异常都吞掉：退出路径上记账失败不该让进程以异常状态收场。
+    """
+    reporter = usage_reporter.peek_reporter()
+    if reporter is None:
+        return
+    try:
+        reporter.flush(rounds=1)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if reporter.sender is not None:
+            reporter.sender.stop(timeout)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def ensure_parent_dir(path: str) -> None:
@@ -501,6 +705,49 @@ def _resume_conflict_response(thread_id: str, snapshot) -> JSONResponse:
             "next": list(getattr(snapshot, "next", ()) or ()),
         },
     )
+
+
+def _non_interrupt_node_response(thread_id: str, next_nodes: list[str]) -> JSONResponse:
+    """线程停在**非中断节点**上时，/approve 与 /resume-workflow 的统一拒绝响应。
+
+    为什么不能用 approve 去 resume 这种线程：线程停在 ``gpt_review`` /
+    ``deepseek_execute`` 这类工作节点上，说明上一轮调用是**中途结束**的
+    （例如上游 502 让节点抛错），并没有 interrupt() 在等人拍板。此时
+    ``Command(resume=...)`` 里的 resume 值不会被任何挂起的 interrupt 消费，
+    节点只是被重新执行一遍——调用方以为自己的 approve / comment / 门禁决策
+    生效了，实际那些字段全部丢失。正确出口是恢复重跑：``POST /retry``。
+    """
+    return JSONResponse(
+        status_code=409,
+        content={
+            "status": "error",
+            "code": "not_an_interrupt",
+            "thread_id": thread_id,
+            "next": list(next_nodes),
+            "detail": (
+                f"thread_id={thread_id} 停在非中断节点（next={list(next_nodes)}），"
+                "这里不是在等人拍板，而是在上一轮调用中途结束了。"
+                "/approve 不会对非中断节点做 resume；请改用 POST /retry "
+                f"（body: {{\"thread_id\": \"{thread_id}\"}}）从当前断点恢复重跑，"
+                "或用 POST /stop 终止"
+            ),
+        },
+    )
+
+
+def _interrupt_gate(snapshot, thread_id: str) -> JSONResponse | None:
+    """校验"能不能 resume"：只有停在人工断点集合上才允许。
+
+    返回 ``None`` 表示放行；否则返回该直接回给调用方的错误响应：
+    - 没有断点（已结束或不存在）→ 原样沿用 404/409 的既有语义；
+    - 停在非中断节点 → 409 并指向 ``POST /retry``。
+    """
+    next_nodes = list(getattr(snapshot, "next", ()) or ())
+    if not next_nodes:
+        return _resume_conflict_response(thread_id, snapshot)
+    if not any(node in HUMAN_INTERRUPT_NODES for node in next_nodes):
+        return _non_interrupt_node_response(thread_id, next_nodes)
+    return None
 
 
 # ---------------------------------------------------------------- 端点
@@ -649,6 +896,8 @@ def describe_models(cfg: dict) -> dict:
             "disable_thinking": bool(conf.get("disable_thinking", False)),
             # 推理模型的思考量压缩开关；不禁用思考、只让它少想一点。
             "reasoning_effort": conf.get("reasoning_effort"),
+            # 单次上游请求超时（秒）；缺省 None 表示用 graph.DEFAULT_REQUEST_TIMEOUT。
+            "request_timeout": conf.get("request_timeout"),
         }
     return {
         "config_path": str(config_path()),
@@ -697,6 +946,12 @@ def _patch_changes(req: "ModelPatchRequest") -> dict:
         changes["temperature"] = req.temperature
     if req.max_tokens is not None:
         changes["max_tokens"] = req.max_tokens
+    if req.reasoning_effort is not None:
+        changes["reasoning_effort"] = req.reasoning_effort
+    if req.disable_thinking is not None:
+        changes["disable_thinking"] = req.disable_thinking
+    if req.request_timeout is not None:
+        changes["request_timeout"] = req.request_timeout
     return changes
 
 
@@ -744,30 +999,39 @@ async def patch_models(req: ModelPatchRequest, request: Request):
             status_code=422,
             content={
                 "status": "error",
-                "detail": "至少需要提供一个要修改的字段（name/provider/base_url/api_key_env/temperature/max_tokens）",
+                "detail": (
+                    "至少需要提供一个要修改的字段（name/provider/base_url/api_key_env/"
+                    "temperature/max_tokens/reasoning_effort/disable_thinking/request_timeout）"
+                ),
             },
         )
 
     if _get_graph(request) is None:
         return _graph_unavailable_response(request)
 
-    try:
-        cfg = apply_model_patch(config_path(), req.role, changes)
-    except ConfigPatchError as exc:
-        return JSONResponse(status_code=500, content={"status": "error", "detail": str(exc)})
+    # 串行化"写回 config.yaml + 重建图"：两条 PATCH 同时进来时，后一条的
+    # apply_model_patch 会读到前一条写了一半的文件，_remount_graph 也会
+    # 交错着替换 app.state.graph，两个响应各自看到的 models 快照对不上。
+    async with _CONFIG_PATCH_LOCK:
+        try:
+            cfg = apply_model_patch(config_path(), req.role, changes)
+        except ConfigPatchError as exc:
+            return JSONResponse(
+                status_code=500, content={"status": "error", "detail": str(exc)}
+            )
 
-    request.app.state.config = cfg
-    try:
-        _remount_graph(request)
-    except Exception as exc:  # noqa: BLE001 - 重建失败要如实上报且不掩盖
-        return JSONResponse(
-            status_code=500,
-            content={
-                "status": "error",
-                "detail": f"配置已写入，但重建图失败：{type(exc).__name__}: {exc}",
-                "models": describe_models(cfg),
-            },
-        )
+        request.app.state.config = cfg
+        try:
+            _remount_graph(request)
+        except Exception as exc:  # noqa: BLE001 - 重建失败要如实上报且不掩盖
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "status": "error",
+                    "detail": f"配置已写入，但重建图失败：{type(exc).__name__}: {exc}",
+                    "models": describe_models(cfg),
+                },
+            )
 
     snapshot = describe_models(cfg)
     role_view = snapshot["roles"][req.role]
@@ -812,42 +1076,54 @@ async def submit(req: SubmitRequest, request: Request):
     if graph is None:
         return _graph_unavailable_response(request)
 
-    # 同一个 thread_id 已经停在断点上时，新任务会被 LangGraph 并入旧状态并
-    # 原样返回上一次的审批载荷——调用方会误以为自己提交的任务已经规划好了。
-    # 这里直接拒绝，让调用方先处理或换一个 thread_id。
     snapshot = await _pending_state(request, req.thread_id)
-    if getattr(snapshot, "next", None):
+    next_nodes = list(getattr(snapshot, "next", ()) or ())
+    if any(node in HUMAN_INTERRUPT_NODES for node in next_nodes):
+        # 已经停在人工断点上：新任务会被 LangGraph 并入旧状态并原样返回上一次的
+        # 审批载荷——调用方会误以为自己提交的任务已经规划好了。直接拒绝。
         return JSONResponse(
             status_code=409,
             content={
                 "status": "error",
+                "code": "awaiting_human",
                 "detail": (
                     f"thread_id={req.thread_id} 已停在待恢复的断点上"
-                    f"（next={list(snapshot.next)}），请先用 /approve 处理该断点"
+                    f"（next={next_nodes}），请先用 /approve 处理该断点"
                     "，或换一个 thread_id 提交新任务"
                 ),
-                "next": list(snapshot.next),
+                "next": next_nodes,
             },
         )
+    if next_nodes:
+        # 停在非中断节点（上一轮调用于是中途结束）。这条线程还没收尾，新需求写进去
+        # 会和半截状态混在一起；要用这条线程继续，走 /retry 恢复重跑。
+        return _non_interrupt_node_response(req.thread_id, next_nodes)
 
-    config = {"configurable": {"thread_id": req.thread_id}}
     try:
-        result = await _run_graph_protected(
-            graph.ainvoke({"messages": [HumanMessage(content=req.message)]}, config)
-        )
-    except GraphInterrupt as exc:  # 兼容抛异常的旧行为
-        return _pending_response(req.thread_id, _extract_interrupt_payloads({"__interrupt__": _interrupts_from_exception(exc)}))
-    except Exception as exc:  # noqa: BLE001 - 模型/网络错误要让调用方看见原因
-        return JSONResponse(
-            status_code=502,
-            content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
-        )
+        async with _thread_execution(req.thread_id):
+            config = {"configurable": {"thread_id": req.thread_id}}
+            try:
+                result = await _run_graph_protected(
+                    graph.ainvoke({"messages": [HumanMessage(content=req.message)]}, config)
+                )
+            except GraphInterrupt as exc:  # 兼容抛异常的旧行为
+                return _pending_response(
+                    req.thread_id,
+                    _extract_interrupt_payloads(
+                        {"__interrupt__": _interrupts_from_exception(exc)}
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - 模型/网络错误要让调用方看见原因
+                return JSONResponse(
+                    status_code=502,
+                    content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
+                )
+    except ThreadBusy:
+        return _thread_busy_response(req.thread_id)
 
     payloads = _extract_interrupt_payloads(result)
     if payloads:
         return _pending_response(req.thread_id, payloads)
-
-    PENDING.pop(req.thread_id, None)
     return _format_done_response(result)
 
 
@@ -859,8 +1135,9 @@ async def approve(req: ApproveRequest, request: Request):
         return _graph_unavailable_response(request)
 
     snapshot = await _pending_state(request, req.thread_id)
-    if not (getattr(snapshot, "next", None) or ()):
-        return _resume_conflict_response(req.thread_id, snapshot)
+    rejection = _interrupt_gate(snapshot, req.thread_id)
+    if rejection is not None:
+        return rejection
 
     action = req.action
     if action is None:
@@ -885,27 +1162,113 @@ async def approve(req: ApproveRequest, request: Request):
     if req.confirm_clear:
         resume_payload["confirm_clear"] = True
 
-    config = {"configurable": {"thread_id": req.thread_id}}
     try:
-        result = await _run_graph_protected(
-            graph.ainvoke(Command(resume=resume_payload), config)
-        )
-    except GraphInterrupt as exc:
-        return _pending_response(
-            req.thread_id,
-            _extract_interrupt_payloads({"__interrupt__": _interrupts_from_exception(exc)}),
-        )
-    except Exception as exc:  # noqa: BLE001
-        return JSONResponse(
-            status_code=502,
-            content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
-        )
+        async with _thread_execution(req.thread_id):
+            config = {"configurable": {"thread_id": req.thread_id}}
+            try:
+                result = await _run_graph_protected(
+                    graph.ainvoke(Command(resume=resume_payload), config)
+                )
+            except GraphInterrupt as exc:
+                return _pending_response(
+                    req.thread_id,
+                    _extract_interrupt_payloads(
+                        {"__interrupt__": _interrupts_from_exception(exc)}
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return JSONResponse(
+                    status_code=502,
+                    content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
+                )
+    except ThreadBusy:
+        return _thread_busy_response(req.thread_id)
 
     payloads = _extract_interrupt_payloads(result)
     if payloads:
         return _pending_response(req.thread_id, payloads, _gate_echo(result))
+    return _format_done_response(result)
 
-    PENDING.pop(req.thread_id, None)
+
+@app.post("/retry")
+async def retry(req: RetryRequest, request: Request):
+    """从非中断节点恢复重跑（上一轮调用中途结束的线程）。
+
+    为什么需要单独的入口：线程停在 ``gpt_review`` / ``deepseek_execute`` 这类
+    工作节点上时，``next`` 非空但**没有任何 interrupt**在等人——上一轮调用于是
+    中途抛错/超时结束了。这种线程不能走 ``/approve``（resume 值无处消费，见
+    ``_non_interrupt_node_response``），也不能再 ``/submit``（会把新需求混进
+    半截状态）。恢复的正确调用是 ``ainvoke(None, config)``：不喂新输入、不喂
+    resume，让 checkpoint 里 ``next`` 指到的节点重新执行。
+
+    请求体用 :class:`RetryRequest`：``thread_id`` 必填，``message`` 只是可选排查
+    备注、不参与执行，避免调用方为了凑字段而编一个无意义的需求。
+    """
+    graph = _get_graph(request)
+    if graph is None:
+        return _graph_unavailable_response(request)
+
+    snapshot = await _pending_state(request, req.thread_id)
+    next_nodes = list(getattr(snapshot, "next", ()) or ())
+    values = getattr(snapshot, "values", None) or {}
+    if not values:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "status": "error",
+                "detail": f"thread_id={req.thread_id} 不存在，请先调用 /submit 或 /stream-workflow",
+            },
+        )
+    if not next_nodes:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "status": "error",
+                "detail": (
+                    f"thread_id={req.thread_id} 已经没有待执行的节点（流程已结束），"
+                    "没有可恢复重跑的部分；要开新任务请用 /submit"
+                ),
+                "next": [],
+            },
+        )
+    if any(node in HUMAN_INTERRUPT_NODES for node in next_nodes):
+        # 停在人工断点上时不能拿 retry 绕过审批：那等于替人做了决定。
+        return JSONResponse(
+            status_code=409,
+            content={
+                "status": "error",
+                "code": "awaiting_human",
+                "detail": (
+                    f"thread_id={req.thread_id} 停在人工断点上（next={next_nodes}），"
+                    "请用 /approve 处理该断点，/retry 不会替人做决定"
+                ),
+                "next": next_nodes,
+            },
+        )
+
+    try:
+        async with _thread_execution(req.thread_id):
+            config = {"configurable": {"thread_id": req.thread_id}}
+            try:
+                result = await _run_graph_protected(graph.ainvoke(None, config))
+            except GraphInterrupt as exc:
+                return _pending_response(
+                    req.thread_id,
+                    _extract_interrupt_payloads(
+                        {"__interrupt__": _interrupts_from_exception(exc)}
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return JSONResponse(
+                    status_code=502,
+                    content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
+                )
+    except ThreadBusy:
+        return _thread_busy_response(req.thread_id)
+
+    payloads = _extract_interrupt_payloads(result)
+    if payloads:
+        return _pending_response(req.thread_id, payloads)
     return _format_done_response(result)
 
 
@@ -951,7 +1314,6 @@ async def stop(req: StopRequest, request: Request):
 
     if values.get("force_stop"):
         # 幂等：已经停过的线程再停一次不报错，如实回显即可。
-        PENDING.pop(req.thread_id, None)
         return {
             "thread_id": req.thread_id,
             "status": "stopped",
@@ -979,7 +1341,6 @@ async def stop(req: StopRequest, request: Request):
             content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
         )
 
-    PENDING.pop(req.thread_id, None)
     after = await _pending_state(request, req.thread_id)
     after_next = list(getattr(after, "next", ()) or ())
     after_values = getattr(after, "values", None) or {}
@@ -1005,16 +1366,19 @@ async def get_state(thread_id: str, request: Request):
     snapshot = await graph.aget_state({"configurable": {"thread_id": thread_id}})
     values = _serialize_value(getattr(snapshot, "values", None) or {})
     next_nodes = list(getattr(snapshot, "next", ()) or ())
-    # 以 checkpoint 里的 next 为准，而不是内存里的 PENDING 字典。
-    #
-    # PENDING 只在"同步端点亲手发起的这一轮"里被写入，一旦后端重启、或那次
-    # 调用走的是 SSE 端点、或线程是更早的进程留下的，字典里就没有对应条目，
-    # 于是 next 明明非空、pending_approval 却报 False。同一个响应里两个字段
-    # 互相矛盾，读状态的人只能猜。next 来自 checkpointer，是唯一权威来源。
+    # 一切以 checkpoint 里的 next 为准：它来自 checkpointer，跨重启/跨端点
+    # 都是同一份事实。曾经的进程内 PENDING 字典只在同步端点亲手发起的那一轮
+    # 里才有条目，后端一重启、或那一轮走的是 SSE、或线程是更早的进程留下的，
+    # next 非空而 pending_approval 报 False，同一个响应里两个字段互相矛盾。
+    # 现在 pending_approval 的判据收窄为"next 落在人工断点上"，由
+    # _approval_stage_of 统一给出。
     approval_stage = _approval_stage_of(values, next_nodes)
     return {
         "thread_id": thread_id,
         "next": next_nodes,
+        # 该线程此刻是否正被某条请求驱动执行。读状态的人据此区分
+        # "停在断点等人"和"还在跑、先别重复驱动"。
+        "running": thread_busy(thread_id),
         # 语义收窄：pending_approval 只表示"正在等人工决策"，不再等同于
         # "next 非空"。线程被中途挂起在 deepseek_execute 之类的工作节点上时，
         # 恢复后是继续干活而不是等人拍板，把它报成 pending_approval 会让调用方
@@ -1044,8 +1408,7 @@ def _approval_stage_of(values: dict, next_nodes: list[str]) -> str:
       ``human_action`` 判据误读成返工）；
     - ``unknown``：没有足够信息（例如空线程）。
     """
-    human_nodes = {"human_approval", "plan_budget_interrupt", "human_escalation"}
-    if any(node in human_nodes for node in next_nodes):
+    if any(node in HUMAN_INTERRUPT_NODES for node in next_nodes):
         return "awaiting_human"
     state_flag = str(values.get("approval_state") or "").strip()
     if state_flag:
@@ -1095,7 +1458,6 @@ async def stream_graph_events(graph, graph_input: Any, thread_id: str):
                     for intr in data["__interrupt__"]:
                         payload = getattr(intr, "value", intr)
                         payload = _serialize_value(payload)
-                        PENDING[thread_id] = payload
                         yield (
                             "event: interrupt\n"
                             f"data: {json.dumps(payload, ensure_ascii=False, default=_json_default)}\n\n"
@@ -1112,7 +1474,6 @@ async def stream_graph_events(graph, graph_input: Any, thread_id: str):
         interrupted = True
         for intr in _interrupts_from_exception(exc):
             payload = _serialize_value(getattr(intr, "value", intr))
-            PENDING[thread_id] = payload
             yield (
                 "event: interrupt\n"
                 f"data: {json.dumps(payload, ensure_ascii=False, default=_json_default)}\n\n"
@@ -1136,7 +1497,6 @@ async def stream_graph_events(graph, graph_input: Any, thread_id: str):
     except Exception:  # noqa: BLE001 - 快照失败不影响 done 事件本身
         final_values = {}
 
-    PENDING.pop(thread_id, None)
     # 终止与"跑完"在 SSE 里也必须能分开：下游读 done 事件的人拿到的若是
     # `completed`，会把一次人工终止当成正常交付。
     stopped = bool((final_values or {}).get("force_stop"))
@@ -1161,9 +1521,33 @@ async def stream_workflow(req: StartRequest, request: Request):
     if graph is None:
         return _graph_unavailable_response(request)
 
+    snapshot = await _pending_state(request, req.thread_id)
+    next_nodes = list(getattr(snapshot, "next", ()) or ())
+    if any(node in HUMAN_INTERRUPT_NODES for node in next_nodes):
+        return JSONResponse(
+            status_code=409,
+            content={
+                "status": "error",
+                "code": "awaiting_human",
+                "detail": (
+                    f"thread_id={req.thread_id} 已停在待恢复的断点上"
+                    f"（next={next_nodes}），请先用 /resume-workflow 处理该断点"
+                    "，或换一个 thread_id 发起新任务"
+                ),
+                "next": next_nodes,
+            },
+        )
+    if next_nodes:
+        return _non_interrupt_node_response(req.thread_id, next_nodes)
+
+    if thread_busy(req.thread_id):
+        return _thread_busy_response(req.thread_id)
+
     initial_input = {"messages": [HumanMessage(content=req.message)]}
     return StreamingResponse(
-        stream_graph_events(graph, initial_input, req.thread_id),
+        _guarded_stream(
+            req.thread_id, stream_graph_events(graph, initial_input, req.thread_id)
+        ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -1177,11 +1561,18 @@ async def resume_workflow(req: ResumeRequest, request: Request):
         return _graph_unavailable_response(request)
 
     snapshot = await _pending_state(request, req.thread_id)
-    if not (getattr(snapshot, "next", None) or ()):
-        return _resume_conflict_response(req.thread_id, snapshot)
+    rejection = _interrupt_gate(snapshot, req.thread_id)
+    if rejection is not None:
+        return rejection
+
+    if thread_busy(req.thread_id):
+        return _thread_busy_response(req.thread_id)
 
     return StreamingResponse(
-        stream_graph_events(graph, Command(resume=req.resume), req.thread_id),
+        _guarded_stream(
+            req.thread_id,
+            stream_graph_events(graph, Command(resume=req.resume), req.thread_id),
+        ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

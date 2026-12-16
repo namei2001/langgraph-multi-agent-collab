@@ -2,11 +2,13 @@
  * Host half of the LangGraph collaboration bundle.
  *
  * Exposes the Python FastAPI service (Gemini plan → GPT review → human approval →
- * DeepSeek execute → GPT refine → DeepSeek fix) as four Agent tools:
+ * DeepSeek execute → GPT refine → DeepSeek fix) as six Agent tools:
  *
  * - `langgraph_collab_submit` starts a run and returns either the finished
  *   artifact or the approval payload that the run stopped on.
  * - `langgraph_collab_approve` resumes that run with a staged decision.
+ * - `langgraph_collab_stop` terminates a run without touching any model.
+ * - `langgraph_collab_state` reports where a thread currently stands.
  * - `langgraph_collab_get_models` reports which model each role currently uses.
  * - `langgraph_collab_set_model` switches one role's model and hot-reloads it.
  *
@@ -99,7 +101,7 @@ const RESULT_SCHEMA = {
     status: {
       type: 'string',
       description:
-        'done, stopped, pending_approval, models, updated, or error. `models` is a configuration snapshot, `updated` is a finished model switch, `stopped` is a run terminated by a stop decision (no delivery).',
+        'done, stopped, pending_approval, models, updated, rechecked, or error. `models` is a configuration snapshot, `updated` is a finished model switch, `stopped` is a run terminated by a stop decision (no delivery), `rechecked` is a read-only state re-read after an ambiguous approve, and a state query reports `ok` with the fields the backend returns.',
     },
     summary: { type: 'string', description: 'One-paragraph human-readable outcome.' },
     data: { type: 'object', description: 'Verbatim JSON body returned by the backend.' },
@@ -175,7 +177,7 @@ function describePending(payload) {
     if (payload.actionable_feedback) lines.push(`建议指令：${payload.actionable_feedback}`)
     lines.push(`已复核 ${payload.review_rounds ?? '?'} 轮，执行返工 ${payload.iterations ?? '?'} 次。`)
     lines.push(
-      '可选动作：replan（补充前提后由规划层重做方案，可传 plan_mode）或 stop（终止交付）。',
+      '可选动作：replan（补充前提后由规划层重做方案，可传 plan_mode）、retry（补充后按原方案继续执行，不再重新规划与审核）或 stop（终止交付）。',
     )
   } else if (stage === 'retry_exhausted_interrupt') {
     // 修复预算耗尽：后端既能加修复轮次，也能带着意见回规划层再改计划。
@@ -225,6 +227,9 @@ function describeRole(role, view) {
   const lines = [`- ${role}: ${name}（${provider}）`]
   if (view?.base_url) lines.push(`    端点：${view.base_url}`)
   if (view?.max_tokens != null) lines.push(`    max_tokens：${view.max_tokens}，temperature：${view.temperature ?? '?'}`)
+  if (view?.reasoning_effort) lines.push(`    reasoning_effort：${view.reasoning_effort}`)
+  if (view?.disable_thinking === true) lines.push('    disable_thinking：已开启（该角色不输出思考内容）')
+  if (view?.request_timeout != null) lines.push(`    request_timeout：${view.request_timeout} 秒`)
   const envName = view?.api_key_env ?? '?'
   lines.push(
     view?.key_configured
@@ -335,14 +340,62 @@ function describeStop(body) {
   return lines.join('\n')
 }
 
+/**
+ * Compose a readable summary of one `/state` snapshot.
+ *
+ * The three fields a caller usually needs to tell apart are spelled out in words
+ * rather than left as booleans: whether a request is still driving the graph
+ * (`running`), whether the thread is parked on a human breakpoint
+ * (`pending_approval`), and which node it would continue at (`next`).
+ */
+function describeState(body) {
+  const stage = typeof body?.approval_stage === 'string' ? body.approval_stage : 'unknown'
+  const lines = [`线程 ${body?.thread_id ?? '?'} 当前阶段：${stage}。`]
+  const next = Array.isArray(body?.next) ? body.next : []
+  lines.push(
+    next.length
+      ? `待执行节点：${next.join('、')}（${STAGE_LABELS[next[0]] ?? next[0]} 起）`
+      : '待执行节点：无（流程已结束，要开新任务请用 langgraph_collab_submit）',
+  )
+  lines.push(
+    body?.running === true
+      ? '运行中：是（有请求正在驱动图，此时不要重复提交或重复审批）'
+      : '运行中：否',
+  )
+  lines.push(
+    body?.pending_approval === true
+      ? '等待人工决策：是（用 langgraph_collab_approve 提交决策）'
+      : '等待人工决策：否',
+  )
+
+  const values = body?.values && typeof body.values === 'object' ? body.values : {}
+  const plan = values.plan
+  if (plan && typeof plan === 'object') {
+    lines.push(`计划 v${plan.version ?? '?'}：${plan.goal ?? ''}`)
+  }
+  const review = values.review
+  if (review && typeof review === 'object') {
+    lines.push(
+      `最近审核：${review.approved ? '通过' : '未通过'}${review.summary ? ` — ${review.summary}` : ''}`,
+    )
+  }
+  if (typeof values.plan_iterations === 'number') {
+    lines.push(`规划已用 ${values.plan_iterations} 次` + (typeof values.iterations === 'number' ? `，执行返工 ${values.iterations} 次。` : '。'))
+  }
+  if (typeof values.force_stop === 'boolean' && values.force_stop) {
+    lines.push('该线程已被终止（force_stop=True），不会继续交付。')
+  }
+  return lines.join('\n')
+}
+
 /** POST one JSON body (kept as a thin alias so existing calls read naturally). */
 function postJson(url, body, signal) {
   return requestJson('POST', url, body, signal)
 }
 
 /** Read one thread's state snapshot. */
-function getJson(url, signal) {
-  return requestJson('GET', url, undefined, signal)
+function getJson(url, signal, fallbackStatus = 'done') {
+  return requestJson('GET', url, undefined, signal, fallbackStatus)
 }
 
 /** The `plan.version|plan_iterations` pair a re-read is compared against. */
@@ -359,11 +412,40 @@ function readSnapshot(data) {
   return {
     next: Array.isArray(data?.next) ? data.next : [],
     approvalStage: typeof data?.approval_stage === 'string' ? data.approval_stage : 'unknown',
+    // `running` comes straight from the backend's ``thread_busy`` view: while it is
+    // true some request is still driving the graph, so `next` is a moving target and
+    // must not be read as "the run has left the planning stage".
+    running: data?.running === true,
     planSignature: planSignature(values),
     planVersion:
       values?.plan && typeof values.plan.version === 'number' ? values.plan.version : null,
     reviewSummary: typeof values?.review?.summary === 'string' ? values.review.summary : '',
   }
+}
+
+/**
+ * Nodes that still belong to the planning phase.
+ *
+ * `approve` with a re-planning action re-enters this chain, so a snapshot sitting
+ * on one of these is not evidence that the run left `gemini_plan` — it may simply
+ * be one hop later in the same plan/review cycle.
+ */
+const PLANNING_NODES = ['gemini_plan', 'gpt_review', 'human_approval']
+
+/**
+ * Whether a snapshot still describes the planning phase, so a re-read should go on.
+ *
+ * Two independent signals keep this honest:
+ * - `running`: the backend says a request is still driving this graph, so `next`
+ *   is only the seam of the moment (a re-planning run passes through gpt_review
+ *   and human_approval before it produces a new plan version);
+ * - `next` listing a planning node: even after the run settles, sitting on the
+ *   planning chain is not "left the planning stage".
+ */
+function stillInPlanning(snapshot) {
+  if (!snapshot) return false
+  if (snapshot.running) return true
+  return snapshot.next.some((node) => PLANNING_NODES.includes(node))
 }
 
 /**
@@ -407,12 +489,17 @@ async function pollStateBounded(url, threadId, signal, baseline) {
       stopReason = 'new_plan'
       break
     }
-    if (snapshot.approvalStage !== 'awaiting_human' && !snapshot.next.includes('gemini_plan')) {
-      // 既没停在人工断点、也不在 gemini_plan：说明它已经离开规划阶段（走到执行、
-      // 收尾或自动收敛），再读也读不出新结论。
-      stopReason = 'left_gemini_plan'
-      break
+    if (stillInPlanning(snapshot)) {
+      // 阶段判定只看"是否还在规划链上"：后端 running=true 说明这一轮还在跑图，
+      // next 只是此刻的接缝；而重新规划会让图从 gemini_plan 走到 gpt_review /
+      // human_approval，停在那些节点同样属于规划阶段。两种情况都继续读，
+      // 不能读成"已经离开规划阶段"——那正是 approve 超时后最容易被误报的一句。
+      continue
     }
+    // 既没停在人工断点、也不在规划链上、还没有请求在驱动它：说明它已经离开
+    // 规划阶段（走到执行、收尾或自动收敛），再读也读不出新结论。
+    stopReason = 'left_gemini_plan'
+    break
   }
 
   return { attempts: reads.length, reads, snapshot, stopReason }
@@ -433,7 +520,13 @@ function describeRecheck(poll, approveFailure) {
     awaiting_human: '已到达人工审批断点',
     new_plan: '已产出新的计划版本',
     left_gemini_plan: '已离开 gemini_plan 阶段',
-    exhausted: `已查满 ${cap} 次仍停在 gemini_plan`,
+    // 查满时的措辞跟着快照走：`next` 仍在 planning 链表头时照旧说 gemini_plan，
+    // 停在规划链的其它节点（或仍在 running）时说"规划阶段"，不把人在 gpt_review
+    // 的情况说成还在 gemini_plan。
+    exhausted:
+      poll.snapshot?.next?.includes('gemini_plan') ?? false
+        ? `已查满 ${cap} 次仍停在 gemini_plan`
+        : `已查满 ${cap} 次仍停留在规划阶段`,
     state_read_failed: '读取状态失败，无法核实',
   }
   lines.push(`停止原因：${reasons[poll.stopReason] ?? poll.stopReason}`)
@@ -544,7 +637,7 @@ export function apply(ctx, config) {
   ctx.tools.register({
     name: 'langgraph_collab_approve',
     description:
-      'Resume a collaboration run that is waiting for a decision. Use approve to execute the plan as-is, revise_partial when the direction is right but steps need adjustment, replan_full when the technical path is wrong. When the run stops on stage human_escalation (the reviewer attributed the failure to the input rather than the execution), answer with replan to have the planner redo the approach, or stop to end the run. When it reports that fix attempts are exhausted, either add fix rounds with retry_more, send it back to planning with revise_partial or replan_full (both add one planning round automatically), or stop. When it reports that the planning budget is used up, use execute to run the current plan as-is, replan for one more planning round, or stop.',
+      'Resume a collaboration run that is waiting for a decision. Use approve to execute the plan as-is, revise_partial when the direction is right but steps need adjustment, replan_full when the technical path is wrong. When the run stops on stage human_escalation (the reviewer attributed the failure to the input rather than the execution), answer with replan to have the planner redo the approach, retry to re-run the current plan unchanged, or stop to end the run. When it reports that fix attempts are exhausted, either add fix rounds with retry_more, send it back to planning with revise_partial or replan_full (both add one planning round automatically), or stop. When it reports that the planning budget is used up, use execute to run the current plan as-is, replan for one more planning round, or stop.',
     parameters: {
       type: 'object',
       properties: {
@@ -690,6 +783,27 @@ export function apply(ctx, config) {
   })
 
   ctx.tools.register({
+    name: 'langgraph_collab_state',
+    description:
+      'Read one thread\'s current state WITHOUT resuming it: which node it would continue at (next), whether a request is still driving the graph (running), whether it is parked on a human breakpoint (pending_approval) and the three values usually needed to judge progress. Use this to check a thread whose approve call timed out or failed before deciding whether to retry, stop, or leave it alone. Read-only: it never calls a model and never changes the thread.',
+    parameters: {
+      type: 'object',
+      properties: {
+        thread_id: { type: 'string', description: 'The thread_id to inspect.' },
+      },
+      required: ['thread_id'],
+      additionalProperties: false,
+    },
+    output: { schema: RESULT_SCHEMA, render: renderResult },
+    async execute(args, exec) {
+      const url = `${endpointUrl(config, ENDPOINTS.state)}/${encodeURIComponent(args.thread_id)}`
+      const result = await getJson(url, exec?.signal, 'ok')
+      if (!result.ok) return result
+      return { ...result, summary: describeState(result.data) }
+    },
+  })
+
+  ctx.tools.register({
     name: 'langgraph_collab_get_models',
     description:
       'Show which model each role of the collaboration chain currently uses (provider, model name, endpoint, token budget) and whether its API key is available. Never returns key material, only the environment variable name and whether it is set.',
@@ -727,7 +841,7 @@ export function apply(ctx, config) {
         },
         name: {
           type: 'string',
-          description: 'Model id understood by the provider, for example gemini-4-carbon or deepseek-flash.',
+          description: 'Model id understood by the provider, for example gemini-4-hydrogen or deepseek-flash.',
         },
         provider: {
           type: 'string',
@@ -752,6 +866,21 @@ export function apply(ctx, config) {
           description:
             'Output token budget. Reasoning models share it with their thinking, so keep it at 32768 or higher (below 4096 the backend returns a risk warning).',
         },
+        reasoning_effort: {
+          type: 'string',
+          enum: ['low', 'medium', 'high'],
+          description:
+            'How much thinking a reasoning model does. Compresses thinking instead of disabling it; `low` is the usual fix for an empty response body.',
+        },
+        disable_thinking: {
+          type: 'boolean',
+          description:
+            'Turn thinking off entirely for this role. Only appropriate on a fallback path that must use tool_choice.',
+        },
+        request_timeout: {
+          type: 'number',
+          description: 'Per-request timeout for this role in seconds, greater than 0 and at most 3600.',
+        },
       },
       required: ['role'],
       additionalProperties: false,
@@ -762,15 +891,17 @@ export function apply(ctx, config) {
       for (const field of ['name', 'provider', 'base_url', 'api_key_env']) {
         if (typeof args[field] === 'string') body[field] = args[field]
       }
-      for (const field of ['temperature', 'max_tokens']) {
+      for (const field of ['temperature', 'max_tokens', 'request_timeout']) {
         if (typeof args[field] === 'number') body[field] = args[field]
       }
+      if (typeof args.reasoning_effort === 'string') body.reasoning_effort = args.reasoning_effort
+      if (typeof args.disable_thinking === 'boolean') body.disable_thinking = args.disable_thinking
       if (Object.keys(body).length === 1) {
         return {
           ok: false,
           status: 'error',
           summary:
-            '至少需要一个要修改的字段（name/provider/base_url/api_key_env/temperature/max_tokens）。只给 role 不会改动任何配置。',
+            '至少需要一个要修改的字段（name/provider/base_url/api_key_env/temperature/max_tokens/reasoning_effort/disable_thinking/request_timeout）。只给 role 不会改动任何配置。',
           data: {},
         }
       }

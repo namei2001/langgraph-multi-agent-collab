@@ -32,11 +32,32 @@ from typing import Iterable
 # ```python\n...\n``` ：语言标记可为空，也允许 py / python3 等写法。
 # 收尾围栏必须与开启围栏同字符（``` 或 ~~~），否则一个正文里出现 ``` 的
 # ~~~ 块会被提前截断。
+#
+# 两条围栏都锚在**行首**（``re.M`` 下 ``^`` 才按行生效）：开启行前面只能是空白，
+# 闭合行必须独占一行。不锚的话，字符串字面量里那行 ``s = "```"`` 会被当成闭合
+# 围栏提前切分，源码从中间断成两块。
 _FENCE_RE = re.compile(
-    r"(?P<fence>```|~~~)(?P<lang>[A-Za-z0-9_+.-]*)[ \t]*\r?\n"
-    r"(?P<body>.*?)\r?\n?[ \t]*(?P=fence)",
-    re.S,
+    r"^[ \t]*(?P<fence>```|~~~)(?P<lang>[A-Za-z0-9_+.-]*)[ \t]*\r?\n"
+    r"(?P<body>.*?)\r?\n?[ \t]*(?P=fence)[ \t]*$",
+    re.S | re.M,
 )
+
+# 粘连围栏：闭合围栏后面**紧跟**下一个开启围栏（`` ``` ```python `` 写成一行）。
+# 行首锚定后这种写法不再能被识别，所以在切块前先把它拆成两行——只加一个换行，
+# 不动任何内容，行的语义也没变。
+_JAMMED_FENCE_RE = re.compile(r"(?P<fence>```|~~~)(?=(?:```|~~~))")
+
+
+def _normalize_jammed_fences(text: str) -> str:
+    """把粘连在同一行的两个围栏拆成两行，返回新文本。
+
+    行首锚定要求闭合围栏独占一行；实测（既有用例）里存在 `` ```json ... ``` ```python ... `` `` 这种
+    闭合与开启写在同一行的产物，不拆就会把两个围栏并成一个、把后一段代码吞进前一段。
+    拆分只影响围栏，不再被识别为围栏的普通文本原样保留。
+    """
+    if not text:
+        return text
+    return _JAMMED_FENCE_RE.sub(lambda m: m.group("fence") + "\n", text)
 
 # 单独一行的文件名标签：``safe_divide.py:`` / ``tests/test_x.py：``（允许中文冒号）；
 # 也允许前面带一句说明（``已创建 safe_divide.py:``），前缀由 `_label_name` 过滤。
@@ -200,6 +221,21 @@ def extract_blocks(text: str) -> list[tuple[str, str]]:
         raise ArtifactError("产物为空，无法还原为文件")
 
     blocks = _fence_blocks(text)
+    if blocks and not any(_is_python_like(lang, code) for lang, code in blocks):
+        # 围栏块里既没有 Python / 测试代码，也没有路径标签——这种"全是别的语言的
+        # 围栏"的产物，说明模型把命令或配置放进了围栏、把真正的 Python 代码写在
+        # 围栏外。直接返回围栏块会把围栏外的代码整段丢掉，把 bash 命令当成产物
+        # 内容。这里先把这些非 Python 围栏剥掉，再按无围栏文本重新分流。
+        remainder = _strip_non_python_fences(text)
+        if remainder.strip():
+            labelled = _split_by_filename_labels(remainder)
+            if labelled:
+                return labelled
+            if looks_like_python(remainder):
+                return [("python", remainder)]
+        # 剥完什么都不剩（纯 bash 产物）：原样返回围栏块，让上层按"无代码可跑"
+        # 处理，而不是凭空造出一个 solution.py。
+        return blocks
     if blocks:
         return blocks
 
@@ -207,6 +243,43 @@ def extract_blocks(text: str) -> list[tuple[str, str]]:
     if labelled:
         return labelled
     return [("python", text)]
+
+
+def _is_python_like(lang: str, code: str) -> bool:
+    """这个围栏块是不是"Python 侧"的内容：Python 语言、测试代码或带路径标签。
+
+    带路径标签的也归进来：``configs/pipeline_config.json`` 这种数据块的路径声明
+    必须被继承到块首（见 :func:`_fence_blocks`），剥掉围栏就等于丢掉路径。
+    """
+    if lang in PYTHON_LANGS or lang == "":
+        return True
+    if is_test_code(code):
+        return True
+    return bool(hint_name(code))
+
+
+def _strip_non_python_fences(text: str) -> str:
+    """把"Python 侧"之外的围栏整段删掉，其余文本原样保留。
+
+    只删围栏块本身（连同它的语言行与闭合行）。用途只有一个：全是非 Python
+    围栏的产物回落到无围栏文本解析前，先把这些围栏去掉，避免它们被
+    :func:`_split_by_filename_labels` 或裸源码兜底当成代码吞进去。
+    """
+    normalized = _normalize_jammed_fences(text)
+    spans: list[tuple[int, int]] = []
+    for match in _FENCE_RE.finditer(normalized):
+        if _is_python_like(match.group("lang").lower(), match.group("body")):
+            continue
+        spans.append((match.start(), match.end()))
+    if not spans:
+        return normalized
+    pieces: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        pieces.append(normalized[cursor:start])
+        cursor = end
+    pieces.append(normalized[cursor:])
+    return "".join(pieces)
 
 
 def _fence_blocks(text: str) -> list[tuple[str, str]]:
@@ -228,11 +301,12 @@ def _fence_blocks(text: str) -> list[tuple[str, str]]:
     越界标签由 :func:`_label_before` 里的 ``safe_relative_path`` 抛错，不静默落盘。
     """
     blocks: list[tuple[str, str]] = []
-    for match in _FENCE_RE.finditer(text):
+    normalized = _normalize_jammed_fences(text)
+    for match in _FENCE_RE.finditer(normalized):
         lang = match.group("lang").lower()
         body = match.group("body")
         if not _hint_name(body):
-            label = _label_before(text[: match.start()])
+            label = _label_before(normalized[: match.start()])
             if label:
                 body = f"# path: {label}\n{body}"
         blocks.append((lang, body))
@@ -781,13 +855,21 @@ def plan_files(
                 imported.append(module)
 
     source_names: list[str] = []
+    # "只有一个源码模块"的推断只看 **Python** 源码块：数据文件（``.json`` / ``.sql``）
+    # 混进产物时，它的存在不该改变 Python 模块的命名——否则一份
+    # "solution.py + configs/cfg.json" 的产物会从 ``solution.py`` 退化
+    # 成 ``module_1.py``，而那份 json 本来只是数据。
+    python_source_count = sum(
+        1 for _i, lang, _code, _hint in source_blocks if lang in _PYTHON_LANGS or lang == ""
+    )
     for order, (_index, lang, code, hint) in enumerate(source_blocks):
         suffix = _LANGUAGE_SUFFIX.get(lang, ".py")
+        sole_python_source = python_source_count == 1 and suffix == ".py"
         if hint:
             name = validator(hint)
-        elif len(source_blocks) == 1 and imported:
+        elif sole_python_source and imported:
             name = validator(f"{imported[0]}{suffix}")
-        elif len(source_blocks) == 1 and suffix == ".py":
+        elif sole_python_source:
             name = "solution.py"
         else:
             name = validator(f"module_{order + 1}{suffix}")

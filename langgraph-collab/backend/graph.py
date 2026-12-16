@@ -105,6 +105,12 @@ class CollaborationState(TypedDict, total=False):
     # 一出就又被闸门判"预算耗尽"，白白烧一次 API 调用。由两个中断节点
     # 在人工明确要求"继续规划"时写入。
     extra_plan_budget: int
+    # ---- 全局复核轮次的追加额度（新增）----
+    # ``max_total_rounds`` 是防死循环的最后一道硬上限，但人工在断点加了预算之后
+    # 旧上限会立刻把流程再拦回同一个断点：改成"只增不减"的追加额度，
+    # 路由判定用 ``max_total_rounds + extra_total_rounds`` 作为实际上限。
+    # 由重规划/返工类决策写入（replan / revise_partial / replan_full / retry_more）。
+    extra_total_rounds: int
     # ---- 审批阶段标记（新增）----
     # "当前这一版计划处于哪个审批阶段"，取值 pending / approved / revision_requested。
     #
@@ -889,6 +895,73 @@ def _get_current_errors(state: CollaborationState) -> str:
     return ""
 
 
+# ----------------------------------------------------------- 预算与重置口径
+#
+# 规划预算、总轮次预算、结构预检计数三者在多个路由与节点里各算一遍，口径一旦
+# 分叉就会出现"同一份状态在两个地方判出不同结论"。这里收成三个 helper，
+# 所有调用点统一走它们。
+
+
+def _plan_budget_remaining(state: CollaborationState, max_plan_iterations: int) -> bool:
+    """规划预算是否还有余额（``max_plan_iterations <= 0`` 表示不限）。
+
+    上限 = ``max_plan_iterations`` + ``extra_plan_budget``（人工在断点追加的额度）。
+    ``plan_iterations`` 缺失时按 0 次算：状态里没有记录就等于还没规划过。
+    """
+    if max_plan_iterations <= 0:
+        return True
+    budget = max_plan_iterations + int(state.get("extra_plan_budget", 0) or 0)
+    return int(state.get("plan_iterations", 0) or 0) < budget
+
+
+def _total_round_budget(state: CollaborationState, max_total_rounds: int) -> int:
+    """复核轮次的实际上限；返回 0 表示不限。
+
+    = ``max_total_rounds`` + ``extra_total_rounds``。后者是人工追加的**全局**额度，
+    只增不减：不加它的话，人工在超限断点里加了修复轮次也没用——总轮次闸门会
+    立刻把流程再拦回同一个断点。
+    """
+    if max_total_rounds <= 0:
+        return 0
+    return max_total_rounds + int(state.get("extra_total_rounds", 0) or 0)
+
+
+def _extra_total_rounds_fields(state: CollaborationState, extra: int) -> dict:
+    """把全局复核轮次上限抬高 ``extra`` 轮（至少 1 轮，只增不减）。"""
+    step = max(1, int(extra or 0))
+    return {"extra_total_rounds": int(state.get("extra_total_rounds", 0) or 0) + step}
+
+
+def _retry_more_total_fields(state: CollaborationState, max_total_rounds: int, extra: int) -> dict:
+    """``retry_more`` 追加的全局额度：保证上限不低于 ``review_rounds + extra``。
+
+    只在旧上限不够用时才写字段——够用时保持原样，避免把无关的轮次预算一起抬高。
+    """
+    if max_total_rounds <= 0:
+        return {}
+    current = int(state.get("extra_total_rounds", 0) or 0)
+    rounds = int(state.get("review_rounds", 0) or 0)
+    needed = rounds + max(1, int(extra or 0)) - max_total_rounds
+    if needed <= current:
+        return {}
+    return {"extra_total_rounds": needed}
+
+
+def _preflight_reset_fields() -> dict:
+    """重规划/重试前把结构预检的两条计数与比对快照归零。
+
+    不归零的话，上一版计划连续撞同一结构错误码的记录会跟着新计划继续累加，
+    新方案一出就被判"原地空转"直接交人工。
+    """
+    return {
+        "preflight_code": "",
+        "preflight_stall": 0,
+        "preflight_fail_streak": 0,
+        "last_preflight_codes": [],
+        "last_artifact_files": [],
+    }
+
+
 # --------------------------------------------------------------- 归因分流
 #
 # 执行后复核要回答两个问题：达标了吗（status），以及如果没达标，**该改谁**
@@ -1623,6 +1696,28 @@ def make_gemini_plan_node(
     return gemini_plan
 
 
+def _gate_delta_for_interrupt(state: CollaborationState, decision, *, promote: str = "") -> tuple[dict, bool]:
+    """断点恢复时把载荷里的门禁操作落地，返回 (状态增量, 是否改动了门禁)。
+
+    只在"本次确实动了门禁"或"状态里本来就有门禁"时才写门禁字段：没有任何门禁
+    相关内容的旧断点载荷不必凭空多出七八个空字段，已有状态形状保持不变。
+    """
+    payload = _gate_payload(decision)
+    result = apply_gate_changes(
+        state.get("active_gates", ""),
+        gate_action=payload["gate_action"],
+        new_gates=payload["new_gates"],
+        remove_gates=payload["remove_gates"],
+        confirm_clear=payload["confirm_clear"],
+        promote=promote,
+    )
+    delta: dict = {}
+    if result["gate_touched"] or str(state.get("active_gates") or "").strip():
+        delta["active_gates"] = result["active_gates"]
+        delta.update(_gate_state_fields(result))
+    return delta, result["gate_touched"]
+
+
 def make_gpt_review_node(model, prompt_cfg: dict | None = None):
     """② GPT：审核计划，给出 approved / revision_scope / issues。"""
     prompt_cfg = prompt_cfg or {}
@@ -1643,6 +1738,9 @@ def make_gpt_review_node(model, prompt_cfg: dict | None = None):
             f"【原始需求】\n{requirement}\n\n"
             f"【待审计划（v{plan.version}）】\n{plan.model_dump_json(indent=2)}"
         )
+        gates = _gates_note(state)
+        if gates:
+            user_prompt = f"{user_prompt}\n\n{gates}"
         review: Review = invoke_structured(
             model, Review, _build_messages(system_prompt, user_prompt), thread_id=_thread_id_of(state, config)
         )
@@ -1864,8 +1962,7 @@ def make_route_after_approval(max_plan_iterations: int = 4):
         action = state.get("human_action", "replan_full")
         if action == "approve":
             return "execute"
-        budget = max_plan_iterations + int(state.get("extra_plan_budget", 0) or 0)
-        if max_plan_iterations > 0 and state.get("plan_iterations", 1) >= budget:
+        if not _plan_budget_remaining(state, max_plan_iterations):
             return "plan_exhausted"
         return "revise_partial" if action == "revise_partial" else "replan_full"
 
@@ -1905,7 +2002,7 @@ def _normalize_plan_budget(raw) -> str:
     return "replan"
 
 
-def make_plan_budget_interrupt_node():
+def make_plan_budget_interrupt_node(max_iterations: int = 3, max_total_rounds: int = 12):
     """规划预算耗尽时的人工决策点。
 
     与 ``retry_exhausted_interrupt``（修复预算烧光）并列：那个问"要不要加钱
@@ -1942,9 +2039,27 @@ def make_plan_budget_interrupt_node():
         if isinstance(decision, dict):
             comment = decision.get("comment") or decision.get("notes", "") or ""
 
+        # 门禁变更与其它人工断点走同一套语义：只有明确放行（execute）时，
+        # 本轮备注才升级成跨版门禁；终止与继续改计划都不 promote。
+        gate_delta, gate_touched = _gate_delta_for_interrupt(
+            state, decision, promote=comment if resolved == "execute" else ""
+        )
+        if gate_touched:
+            writer(
+                {
+                    "stage": "human_approval",
+                    "summary": f"活动门禁变更：\n{gate_delta.get('gate_feedback', '')}",
+                }
+            )
+
         if resolved == "stop":
             writer({"stage": "human_approval", "summary": "人工选择终止（规划预算耗尽）"})
-            return {"force_stop": True}
+            return {
+                "force_stop": True,
+                "stop_reason": "plan_budget_interrupt: 人工在规划预算耗尽断点选择终止",
+                "approval_state": "stopped",
+                **gate_delta,
+            }
 
         if resolved == "execute":
             # 明确放行：把动作改成 approve，让审批路由直接进执行，
@@ -1954,6 +2069,8 @@ def make_plan_budget_interrupt_node():
                 "human_action": "approve",
                 "human_approved": True,
                 "human_comment": comment or state.get("human_comment", ""),
+                "approval_state": "approved",
+                **gate_delta,
             }
 
         writer({"stage": "human_approval", "summary": "人工选择追加一轮规划预算"})
@@ -1961,6 +2078,15 @@ def make_plan_budget_interrupt_node():
             "extra_plan_budget": int(state.get("extra_plan_budget", 0) or 0) + 1,
             # 追加预算意味着"还要改计划"，按人工原来的要求继续走修订。
             "plan_origin": "user_revise",
+            "approval_state": "revision_requested",
+            # 新计划重新获得完整修复预算：上一版追加的修复轮次不带进新计划。
+            "extra_retries": 0,
+            # 全局复核轮次上限同步抬高：只加规划预算不加它的话，总轮次闸门
+            # 会把流程立刻再拦回同一个断点。
+            **_extra_total_rounds_fields(state, max_iterations),
+            # 新计划要重新走一遍结构预检，旧计数不能带过去。
+            **_preflight_reset_fields(),
+            **gate_delta,
         }
         if comment:
             out["human_comment"] = comment
@@ -2013,11 +2139,20 @@ def _sandbox_round(state: CollaborationState) -> int:
     return int(state.get("iterations", 0) or 0)
 
 
-def make_deepseek_execute_node(model, prompt_cfg: dict | None = None, sandbox: Sandbox | None = None):
+def make_deepseek_execute_node(
+    model,
+    prompt_cfg: dict | None = None,
+    sandbox: Sandbox | None = None,
+    max_feedback_chars: int = 1200,
+):
     """④ DeepSeek：按获批计划执行，产出 ExecutionReport。
 
     配置了 ``sandbox`` 时，产物会被落到隔离目录里真实跑一遍 pytest，
     ``logs`` 换成真实测试输出、``errors`` 换成真实失败摘要；否则沿用模型自报。
+
+    重试时（状态里已有上一轮的修复/修订计划或报错快照）把失败摘要注入提示词，
+    让新一次执行知道上一轮为什么没达标；成功执行会清掉上一轮遗留的修复状态，
+    避免陈旧 fix 继续盖住本轮的真实结论。
     """
     prompt_cfg = prompt_cfg or {}
     system_prompt = prompt_cfg.get(
@@ -2058,10 +2193,23 @@ def make_deepseek_execute_node(model, prompt_cfg: dict | None = None, sandbox: S
         requirement_note = (
             f"\n\n【原始需求与验收契约】\n{requirement}" if requirement else ""
         )
+        # 只在本轮确实是"重试"时注入失败摘要：首轮执行没有上一轮失败可带，
+        # 硬塞一个"无"只会让提示词多一段无信息内容。
+        retry_digest_note = ""
+        if (
+            state.get("fix") is not None
+            or state.get("revised_plan") is not None
+            or _get_current_errors(state)
+        ):
+            retry_digest_note = (
+                "\n\n【上一轮失败摘要（本次执行为重试，请据此规避同样的问题）】\n"
+                f"{_failure_digest(state, max_feedback_chars)}"
+            )
         user_prompt = (
             f"请按以下已批准计划执行任务并输出执行报告：\n\n"
             f"【执行计划（v{state['plan'].version}）】\n{state['plan'].model_dump_json(indent=2)}"
             f"{requirement_note}{human_note}{sandbox_note}"
+            f"{retry_digest_note}{_gates_note(state)}"
         )
         execution: ExecutionReport = invoke_structured(
             model,
@@ -2100,7 +2248,14 @@ def make_deepseek_execute_node(model, prompt_cfg: dict | None = None, sandbox: S
                 "stage": "deepseek_execute",
                 "summary": "执行完成" + ("（有报错）" if (execution.errors or "").strip() else "（无报错）"),
             })
-        out = {"execution": execution}
+        # 新一轮执行作废上一轮的修复/修订结论：不清理的话，旧 fix 的残余报错
+        # 会被 _get_current_errors 优先采用，复核于是仍在报上一版方案的错。
+        out = {
+            "execution": execution,
+            "fix": None,
+            "revised_plan": None,
+            "has_runtime_error": False,
+        }
         if meta:
             out["sandbox_meta"] = meta
         return out
@@ -2176,55 +2331,10 @@ def make_gpt_refine_node(
         preflight_files = _artifact_files_of(state)
         streak_fields = _preflight_streak_fields(state, preflight_codes, preflight_files)
 
-        # 结构预检已经判"同一错误码连续多轮无变化"时，复核的结论是确定的：
-        # 这是结构缺陷，交人工。此时不必再调一次模型——模型看不到沙箱目录，
-        # 只会照着自己写过的 artifact 再自评一遍"包结构没问题"，白烧一次调用。
-        preflight_early = _preflight_gate(state, preflight_stall_limit)
-        if preflight_early is not None and preflight_early["exhausted"]:
-            revised = RevisedPlan(
-                feedback=_preflight_feedback(preflight_early),
-                patches=[
-                    Patch(
-                        target="package-layout",
-                        action=(
-                            f"按预检错误码 {preflight_early['code']} 修正产物目录结构与 "
-                            "`__init__.py`，使目标包可被真实 import"
-                        ),
-                    )
-                ],
-                acceptance=[],
-                status="FAIL",
-                route_to="HUMAN",
-                error_type="AMBIGUOUS_INPUT",
-                reason=preflight_early["summary"],
-                actionable_feedback=_preflight_feedback(preflight_early),
-            )
-            writer({
-                "stage": "gpt_refine",
-                "summary": (
-                    f"结构预检连续 {preflight_early['stall']} 轮报同一错误码"
-                    f"（{preflight_early['code']}），跳过模型复核直接交人工"
-                ),
-            })
-            return {
-                "revised_plan": revised,
-                "review_rounds": review_round,
-                # 结构缺陷不是"执行层连续失败"，不动这个计数器，
-                # 否则升级路径会被结构问题污染。
-                "consecutive_execution_errors": state.get(
-                    "consecutive_execution_errors", 0
-                ),
-                "plan_origin": state.get("plan_origin") or "initial",
-                "preflight_code": preflight_early["code"],
-                "preflight_stall": preflight_early["stall"],
-                # 两道计数器同步推进：按码计数已经耗尽，不分码的那条也照记，
-                # 否则人工放行后重新进入修复时基线是错的。
-                **streak_fields,
-            }
-
-        # 按码计数没耗尽，但可能是"换个码接着转"：错误码集合没缩小、产出文件
-        # 集合也没变，连续 N 轮都是这样。这类空转完全瞒得过按码计数（每轮都
-        # 换码，计数每次归零），只能靠不分码的那条计数兜住。
+        # 全局防空转闸门先判：错误码集合没缩小、产出文件集合也没变，连续 N 轮
+        # 都是这样。这类空转完全瞒得过按码计数（每轮都换码，计数每次归零），
+        # 只能靠不分码的那条计数兜住。它比按码闸门更严（同时要求"没缩小"和
+        # "文件集合没变"），所以两条都命中时以它为准。
         global_stall = _preflight_global_stall(
             state, preflight_global_stall_limit, preflight_codes, preflight_files
         )
@@ -2281,6 +2391,63 @@ def make_gpt_refine_node(
                 out["active_gates"] = _merge_active_gates(gates, "")
             return out
 
+        # 结构预检一旦阻断，本轮结论就是确定的：沙箱根本没跑测试，模型看不到
+        # 沙箱目录，再问它一次只会照着自己写过的 artifact 自评"包结构没问题"，
+        # 白烧一次调用。所以**任何**阻断都直接按预检结论早退，一次模型调用都不发。
+        # 是否耗尽只决定这一轮交谁：耗尽 → 人工；未耗尽 → 打回执行层修结构。
+        preflight_early = _preflight_gate(state, preflight_stall_limit)
+        if preflight_early is not None:
+            exhausted = preflight_early["exhausted"]
+            revised = RevisedPlan(
+                feedback=_preflight_feedback(preflight_early),
+                patches=[
+                    Patch(
+                        target="package-layout",
+                        action=(
+                            f"按预检错误码 {preflight_early['code']} 修正产物目录结构与 "
+                            "`__init__.py`，使目标包可被真实 import"
+                        ),
+                    )
+                ],
+                acceptance=[],
+                status="FAIL",
+                route_to="HUMAN" if exhausted else "DEEPSEEK",
+                error_type="AMBIGUOUS_INPUT" if exhausted else "EXECUTION_ERROR",
+                reason=(
+                    f"结构预检拦截（错误码 {preflight_early['code']}，连续 "
+                    f"{preflight_early['stall']} 轮）：{preflight_early['summary']}"
+                ),
+                actionable_feedback=_preflight_feedback(preflight_early),
+            )
+            writer({
+                "stage": "gpt_refine",
+                "summary": (
+                    f"结构预检拦截（错误码 {preflight_early['code']}，连续 "
+                    f"{preflight_early['stall']} 轮），跳过模型复核："
+                    + ("已升级人工" if exhausted else "打回执行层修正结构")
+                ),
+            })
+            return {
+                "revised_plan": revised,
+                "review_rounds": review_round,
+                # 结构缺陷不是"执行层连续失败"，不动这个计数器，
+                # 否则升级路径会被结构问题污染。
+                "consecutive_execution_errors": state.get(
+                    "consecutive_execution_errors", 0
+                ),
+                "plan_origin": state.get("plan_origin") or "initial",
+                "preflight_code": preflight_early["code"],
+                "preflight_stall": preflight_early["stall"],
+                # 两道计数器同步推进：不管这轮早退还是继续，跨轮的失败快照都要更新，
+                # 否则人工放行后重新进入修复时基线是错的。
+                **streak_fields,
+                # 早退同样要保留既有活动门禁：人工写下的约束跨版成立，
+                # 不能因为"这轮没走正常复核"就在中断载荷里丢掉。
+                "active_gates": _merge_active_gates(
+                    str(state.get("active_gates") or ""), ""
+                ),
+            }
+
         fix_section = ""
         if prev_fix is not None:
             # 显式透传上一轮修复的校验结论，让 GPT 能直接判断是否真的修干净了。
@@ -2308,7 +2475,7 @@ def make_gpt_refine_node(
             f"【原计划】\n{state['plan'].model_dump_json(indent=2)}"
             f"{requirement_note}\n\n"
             f"【执行反馈（logs 为执行期原始日志）】\n{execution.model_dump_json(indent=2)}"
-            f"{fix_section}"
+            f"{fix_section}{_gates_note(state)}"
         )
         revised: RevisedPlan = invoke_structured(
             model,
@@ -2430,7 +2597,7 @@ def make_gpt_refine_node(
                 )
             ),
         })
-        return {
+        out = {
             "revised_plan": revised,
             "review_rounds": review_round,
             "consecutive_execution_errors": consecutive_out,
@@ -2444,6 +2611,12 @@ def make_gpt_refine_node(
             # 否则下一轮再失败会接着旧的链条往上加，等于凭空多算好几轮。
             **streak_fields,
         }
+        # 活动门禁只增不减地透传下去：复核节点本身不改门禁，但要保证它与
+        # 其它节点一样把人工已批准的约束带到下一轮的状态里。
+        out["active_gates"] = _merge_active_gates(
+            str(state.get("active_gates") or ""), ""
+        )
+        return out
 
     return gpt_refine
 
@@ -2488,6 +2661,7 @@ def make_deepseek_fix_node(model, prompt_cfg: dict | None = None, sandbox: Sandb
             f"{requirement_note}\n\n"
             f"【当前产物】\n{current_artifact}\n\n"
             f"【历史参考（logs 为执行期原始日志）】\n日志：{execution.logs}\n历史报错：{execution.errors}"
+            f"{_gates_note(state)}"
         )
 
         fix: FixReport = invoke_structured(
@@ -2633,13 +2807,13 @@ def make_route_after_refine(
         # 旧式输出（无归因字段）也必须在闸门之后判，否则它只受修复预算约束，
         # 而 max_total_rounds 被配成 0 时同样能无限绕。
         rounds = state.get("review_rounds", 0)
-        if max_total_rounds > 0 and rounds >= max_total_rounds:
+        total_budget = _total_round_budget(state, max_total_rounds)
+        if total_budget > 0 and rounds >= total_budget:
             return "exhausted"
 
         it = state.get("iterations", 0)
         fix_limit = max_iterations + state.get("extra_retries", 0)
-        plans = state.get("plan_iterations", 0)
-        plan_budget_left = not (max_plan_iterations > 0 and plans >= max_plan_iterations)
+        plan_budget_left = _plan_budget_remaining(state, max_plan_iterations)
 
         # --- 3) 最后按归因分流 ---
         if attribution is None:
@@ -2668,7 +2842,11 @@ def make_route_after_refine(
     return route_after_refine
 
 
-def retry_exhausted_interrupt_node(state: CollaborationState) -> dict:
+def retry_exhausted_interrupt_node(
+    state: CollaborationState,
+    max_iterations: int = 3,
+    max_total_rounds: int = 12,
+) -> dict:
     """修复次数耗尽：二次 interrupt 把决策权交还人工。
 
     支持的动作分三类，语义完全不同，不能合并成"非 retry_more 就终止"：
@@ -2678,11 +2856,16 @@ def retry_exhausted_interrupt_node(state: CollaborationState) -> dict:
       不是让执行层再猜一遍。这类动作必须回到 ``gemini_plan``，因此顺带追加
       一轮规划预算——规划额度多半已经用满，不追加的话新计划会被闸门直接
       判"预算耗尽"，白烧一次 API 调用；
-    * ``stop``：终止。
+         * ``stop``：终止。
 
     早先的实现只认 ``retry_more``，其余一律 ``force_stop``：实测里人工在
     这个断点提交 ``revise_partial``（明确要求产出下一版计划），结果被当成
     "终止"，计划版本永远停在 5，人工那句话等于没说过。
+
+    三类动作都要抬高全局总轮次上限（``extra_total_rounds``）：修复预算与
+    规划预算只能管各自动层，真正拦住"加了预算仍原地打转"的是总轮次闸门。
+    回到规划层与标记重试的动作还要把结构预检计数归零，否则上一版方案撞
+    同一结构缺陷的记录会被带进新方案，一出计划就被判原地空转。
     """
     writer = _safe_stream_writer()
     iterations = state.get("iterations", 0)
@@ -2719,6 +2902,17 @@ def retry_exhausted_interrupt_node(state: CollaborationState) -> dict:
     elif human_cmd:
         raw_action = str(human_cmd).strip().lower()
 
+    gate_delta, gate_touched = _gate_delta_for_interrupt(
+        state, human_cmd, promote=comment if raw_action == "retry_more" else ""
+    )
+    if gate_touched:
+        writer(
+            {
+                "stage": "gpt_refine",
+                "summary": f"活动门禁变更：\n{gate_delta.get('gate_feedback', '')}",
+            }
+        )
+
     # 兼容审批语义里的同义词：这两种写法都表达"要改计划"。
     if raw_action in ("revise_partial", "replan_full", "replan"):
         # 归一成审批枚举里的两个合法值，别把 "replan" 这种别名写进 human_action。
@@ -2736,6 +2930,13 @@ def retry_exhausted_interrupt_node(state: CollaborationState) -> dict:
             "human_action": normalized,
             "human_approved": False,
             "force_stop": False,
+            "approval_state": "revision_requested",
+            # 新计划至少获得一整轮修复预算：上一版的 extra_retries 不该被带过去，
+            # 但一次返工至少要能跑 max(1, max_iterations) 次执行+修复。
+            "extra_retries": 0,
+            **_extra_total_rounds_fields(state, max_iterations),
+            **_preflight_reset_fields(),
+            **gate_delta,
         }
         if comment:
             out["human_comment"] = comment
@@ -2750,6 +2951,10 @@ def retry_exhausted_interrupt_node(state: CollaborationState) -> dict:
         extra = max(1, extra)
         writer({"stage": "gpt_refine", "summary": f"人工选择追加 {extra} 轮修复"})
         out = {"extra_retries": state.get("extra_retries", 0) + extra}
+        # 只在上限确实不够时抬高总轮次上限：state 里没有 max_total_rounds
+        # 调用口径（单测直接构造的旧 state）时返回空字典，保持输出形状不变。
+        out.update(_retry_more_total_fields(state, max_total_rounds, extra))
+        out.update(gate_delta)
         if comment:
             out["human_comment"] = comment
             # 同一类留痕：这条意见在后续归因修订里同样会被清掉。
@@ -2768,7 +2973,27 @@ def retry_exhausted_interrupt_node(state: CollaborationState) -> dict:
         })
     else:
         writer({"stage": "gpt_refine", "summary": "人工选择终止交付"})
-    return {"force_stop": True}
+    return {
+        "force_stop": True,
+        "stop_reason": "retry_exhausted_interrupt: 人工在修复预算耗尽断点选择终止",
+        "approval_state": "stopped",
+        **gate_delta,
+    }
+
+
+def make_retry_exhausted_interrupt_node(max_iterations: int = 3, max_total_rounds: int = 12):
+    """把 ``retry_exhausted_interrupt_node`` 的配置参数绑定成图节点。
+
+    直接注册模块级函数会把 ``max_iterations`` / ``max_total_rounds`` 暴露成
+    LangGraph 的额外入参（图只会给节点传 state 与 config），因此这里用工厂
+    包一层只吃 ``state`` 的函数；模块级函数本身仍保持单参数可调，供现有
+    单测直接调用。
+    """
+
+    def retry_exhausted_interrupt(state: CollaborationState) -> dict:
+        return retry_exhausted_interrupt_node(state, max_iterations, max_total_rounds)
+
+    return retry_exhausted_interrupt
 
 
 def route_after_exhausted(state: CollaborationState) -> str:
@@ -2841,7 +3066,7 @@ def _normalize_escalation(raw, revised) -> str:
     return "replan"
 
 
-def make_human_escalation_node(max_total_rounds: int = 12):
+def make_human_escalation_node(max_total_rounds: int = 12, max_iterations: int = 3):
     """归因为"输入缺前提"时的挂起点：把问题原样抛给人工，而不是自己猜。
 
     这个节点与 ``retry_exhausted_interrupt`` 的区别在语义：后者是"预算烧光了，
@@ -2877,34 +3102,29 @@ def make_human_escalation_node(max_total_rounds: int = 12):
         comment = ""
         if isinstance(decision, dict):
             comment = str(decision.get("comment") or decision.get("notes") or "")
-        gate_payload = _gate_payload(decision)
 
         writer({"stage": "human_escalation", "summary": f"人工选择 {action}"})
         # 人工在这个断点写下的约束同属"已生效的门禁"，跨版保留。
         # 与 ``human_comment`` 并行存在：后者按轮更新，前者只增不减。
         # 条目级增删与审批断点走同一套语义：这里也接受 gate_action / remove_gates
         # / confirm_clear，撤销未命中同样把现存清单回显出来。
-        gate_result = apply_gate_changes(
-            state.get("active_gates", ""),
-            gate_action=gate_payload["gate_action"],
-            new_gates=gate_payload["new_gates"],
-            remove_gates=gate_payload["remove_gates"],
-            confirm_clear=gate_payload["confirm_clear"],
-            promote=comment if action != "stop" else "",
+        gate_delta, gate_touched = _gate_delta_for_interrupt(
+            state, decision, promote=comment if action != "stop" else ""
         )
-        if gate_result["gate_touched"]:
+        if gate_touched:
             writer(
                 {
                     "stage": "human_escalation",
-                    "summary": f"活动门禁变更：\n{gate_result['gate_feedback']}",
+                    "summary": f"活动门禁变更：\n{gate_delta.get('gate_feedback', '')}",
                 }
             )
 
         out: dict = {"escalation_action": action, "human_comment": comment}
-        out["active_gates"] = gate_result["active_gates"]
-        out.update(_gate_state_fields(gate_result))
+        out.update(gate_delta)
         if action == "stop":
             out["force_stop"] = True
+            out["stop_reason"] = "human_escalation: 人工在信息不足挂起断点选择终止"
+            out["approval_state"] = "stopped"
         elif action == "replan":
             # 人工没要求推翻方向时走局部修订；显式要求 full 时才整体重构。
             requested_mode = ""
@@ -2912,10 +3132,23 @@ def make_human_escalation_node(max_total_rounds: int = 12):
                 requested_mode = str(decision.get("plan_mode") or "").lower()
             out["plan_mode"] = "full" if requested_mode == "full" else "partial"
             out["plan_origin"] = "user_revise"
+            out["approval_state"] = "revision_requested"
+            # 换方案后预检计数与修复/复核轮次都该从新一轮起算：不归零的话
+            # 上一版连续撞结构的记录会立刻把新方案判成原地空转。
+            out["extra_retries"] = 0
+            out.update(_preflight_reset_fields())
+            out.update(_extra_total_rounds_fields(state, max_iterations))
         else:  # retry：按原方案继续，从执行开始（方案没变，不必再规划与审核）
             out["plan_origin"] = "user_revise"
             out["human_action"] = "approve"
             out["human_approved"] = True
+            out["approval_state"] = "approved"
+            # 重试同样要清预检计数：上一轮的"同一结构错误码停滞"不是新一次
+            # 执行的结论，带过去会让首轮就把路堵死。
+            out.update(_preflight_reset_fields())
+            # 重试会再走一轮复核，总轮次闸门必须放行这一轮，否则重试刚
+            # 进 gpt_refine 就被判回同一个断点。
+            out.update(_extra_total_rounds_fields(state, 1))
         return out
 
     return human_escalation
@@ -2993,8 +3226,7 @@ def make_route_after_review(
             return "human"
         if int(state.get("auto_converge", 0) or 0) >= auto_converge_rounds:
             return "human"
-        budget = max_plan_iterations + int(state.get("extra_plan_budget", 0) or 0)
-        if max_plan_iterations > 0 and state.get("plan_iterations", 1) >= budget:
+        if not _plan_budget_remaining(state, max_plan_iterations):
             return "human"
         previous = state.get("auto_converge_signature")
         if previous and previous == _plan_signature(state.get("plan")):
@@ -3118,7 +3350,12 @@ def build_graph(
     g.add_node("human_approval", human_approval_node)
     g.add_node(
         "deepseek_execute",
-        make_deepseek_execute_node(deepseek, prompts.get("deepseek_execute"), sandbox=sandbox),
+        make_deepseek_execute_node(
+            deepseek,
+            prompts.get("deepseek_execute"),
+            sandbox=sandbox,
+            max_feedback_chars=max_feedback_chars,
+        ),
     )
     g.add_node(
         "gpt_refine",
@@ -3134,10 +3371,19 @@ def build_graph(
         "deepseek_fix",
         make_deepseek_fix_node(deepseek, prompts.get("deepseek_fix"), sandbox=sandbox),
     )
-    g.add_node("retry_exhausted_interrupt", retry_exhausted_interrupt_node)
-    g.add_node("human_escalation", make_human_escalation_node(max_total_rounds))
+    g.add_node(
+        "retry_exhausted_interrupt",
+        make_retry_exhausted_interrupt_node(max_iterations, max_total_rounds),
+    )
+    g.add_node(
+        "human_escalation",
+        make_human_escalation_node(max_total_rounds, max_iterations),
+    )
     # 规划预算耗尽时的人工决策点（与修复预算耗尽分开，避免两种预算混为一谈）。
-    g.add_node("plan_budget_interrupt", make_plan_budget_interrupt_node())
+    g.add_node(
+        "plan_budget_interrupt",
+        make_plan_budget_interrupt_node(max_iterations, max_total_rounds),
+    )
 
     g.add_edge(START, "gemini_plan")
 

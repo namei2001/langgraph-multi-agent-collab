@@ -28,7 +28,8 @@
 
 from __future__ import annotations
 
-import re
+import ast
+import importlib.util
 import sys
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -42,6 +43,7 @@ from artifact_files import (
     extract_blocks,
     has_test_files,
     hint_name,
+    is_test_code,
     normalize_layout,
     plan_files,
 )
@@ -111,10 +113,8 @@ class PreflightResult:
         return f"结构预检未通过：{reasons}"
 
 
-_IMPORT_RE = re.compile(
-    r"^[ \t]*(?:from[ \t]+([A-Za-z_][\w.]*)[ \t]+import\b|import[ \t]+([A-Za-z_][\w.]*))",
-    re.M,
-)
+# 语言标记为空、或这几个别名，都按 Python 源码处理（与 ``plan_files`` 同口径）。
+_PYTHON_BLOCK_LANGS = frozenset({"", "python", "python3", "py"})
 
 
 def _declared_paths(artifact: str) -> list[str]:
@@ -136,22 +136,153 @@ def _declared_paths(artifact: str) -> list[str]:
     return paths
 
 
+def _python_sources(artifact: str) -> list[tuple[str, str]]:
+    """取出产物里的 Python 代码块：``[(声明路径, 源码), ...]``。
+
+    只对 Python 块做 import 分析：`` ```bash ` `` / ```` ```sql ```` 这类围栏里的
+    ``import`` 是别的语言的语法（甚至只是一行命令），按 Python 解读会凭空
+    报出"缺本地模块"，把一份结构没问题的产物在落盘前拦下。
+
+    声明路径取块内 ``# path:``，与 ``plan_files`` 同一口径——相对导入要按它
+    解析到具体包，拿不到声明就只能跳过（不猜）。
+    """
+    try:
+        blocks = extract_blocks(artifact or "")
+    except ArtifactError:
+        return []
+    sources: list[tuple[str, str]] = []
+    for lang, code in blocks:
+        if lang not in _PYTHON_BLOCK_LANGS and not is_test_code(code):
+            continue
+        sources.append((hint_name(code), code))
+    return sources
+
+
+def _ast_imports(code: str) -> tuple[list[str], list[tuple[int, str]]]:
+    """AST 解析一段 Python 源码，返回 ``(绝对导入名, 相对导入[(层级, 模块)])``。
+
+    用 AST 而不是正则：正则会把注释、字符串字面量里的 ``import`` 也算进来
+    （实测 ``python -c "import x"`` 这种文本会被误判成缺包）。语法错误时返回
+    空——语法问题由沙箱里真实的 pytest 收集如实报出，预检不替它猜。
+    """
+    try:
+        tree = ast.parse(code or "")
+    except SyntaxError:
+        return [], []
+    absolute: list[str] = []
+    relative: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = str(alias.name or "").strip()
+                if name and name not in absolute:
+                    absolute.append(name)
+        elif isinstance(node, ast.ImportFrom):
+            level = int(node.level or 0)
+            module = str(node.module or "").strip()
+            if level > 0:
+                relative.append((level, module))
+            elif module and module not in absolute:
+                absolute.append(module)
+    return absolute, relative
+
+
+def _collect_imports(artifact: str) -> tuple[list[str], list[tuple[str, int, str]]]:
+    """收集产物里的两类 import：``(绝对导入名列表, [(声明路径, 层级, 模块)])``。
+
+    绝对导入**保留点号**（``pkg.mod``）——带点说明产物在按包引用自己，这类
+    引用在 ``flat`` 落盘模式下归 ``flat_package`` 判据管。
+    """
+    absolute: list[str] = []
+    relative: list[tuple[str, int, str]] = []
+    for declared, code in _python_sources(artifact):
+        abs_names, rel_names = _ast_imports(code)
+        for name in abs_names:
+            if name not in absolute:
+                absolute.append(name)
+        for level, module in rel_names:
+            relative.append((declared, level, module))
+    return absolute, relative
+
+
 def _dotted_imports(artifact: str) -> list[str]:
-    """产物里所有被 import 的模块名（**保留点号**，去重、保序）。
+    """产物里所有被 import 的绝对模块名（**保留点号**，去重、保序）。
 
     保留 ``pkg.helper`` 的点号是有意的：带点的 import 说明产物在按包引用
     自己的模块，这种情况归 ``flat_package`` 判据管，不该再报一次缺模块。
     """
-    names: list[str] = []
-    for dotted, plain in _IMPORT_RE.findall(artifact or ""):
-        name = (dotted or plain).strip()
-        if name and name not in names:
-            names.append(name)
+    names, _relative = _collect_imports(artifact)
     return names
 
 
 def _top_level(name: str) -> str:
     return str(name or "").split(".")[0].strip()
+
+
+def _resolve_relative(declared_path: str, level: int, module: str) -> str:
+    """把相对导入按文件声明的包路径解析成绝对模块名；解析不了返回空串。
+
+    ``level == 1`` 指向当前文件所在的包：``pkg/__init__.py`` 与 ``pkg/mod.py``
+    的 level 1 都是 ``pkg``，``level == 2`` 再往上一层。声明路径缺失、或层级
+    超出可解析深度（如 ``from ...x import y``）时返回空串——**不猜**，也就不报。
+    """
+    if level < 1:
+        return ""
+    parts = [
+        part
+        for part in str(declared_path or "").replace("\\", "/").split("/")
+        if part not in ("", ".")
+    ]
+    if not parts:
+        return ""
+    # 文件名本身不是包的一部分：__init__.py 的所在目录就是包，普通模块要摘掉自己
+    package_parts = parts[:-1]
+    up = level - 1
+    if up > len(package_parts):
+        return ""
+    base = package_parts[: len(package_parts) - up] if up else package_parts
+    if not base:
+        return ""
+    return ".".join(base + ([module] if module else []))
+
+
+def _local_module_names(files: Sequence[str]) -> set[str]:
+    """从规划出的文件清单推出本地模块的点号名：``pkg/mod.py`` → ``pkg.mod``。
+
+    ``pkg/__init__.py`` 记作包名 ``pkg`` 本身（它也能被 ``import pkg``）。
+    只收 Python 文件——数据文件不是可导入模块。
+    """
+    names: set[str] = set()
+    for name in files:
+        parts = [
+            part
+            for part in str(name).replace("\\", "/").split("/")
+            if part not in ("", ".")
+        ]
+        if not parts or not parts[-1].endswith((".py", ".pyw")):
+            continue
+        if parts[-1] == "__init__.py":
+            module_parts = parts[:-1]
+        else:
+            module_parts = parts[:-1] + [PurePosixPath(parts[-1]).stem]
+        if module_parts:
+            names.add(".".join(module_parts))
+    return names
+
+
+def _module_available(name: str) -> bool:
+    """当前解释器能否找到这个名字的模块（环境感知）。
+
+    只用 ``importlib.util.find_spec`` 做查找、**不导入模块本体**；查找本身
+    可能抛异常（相对名、父包不是真包、路径钩子故障），一律按"找不到"处理——
+    预检不该因为环境查找失败而崩，也不该替环境故障下"缺模块"以外的结论。
+    """
+    if not name or "." in name:
+        return False
+    try:
+        return importlib.util.find_spec(name) is not None
+    except Exception:  # noqa: BLE001 - find_spec 的失败形态不止 ImportError
+        return False
 
 
 def _declared_packages(artifact: str) -> dict[str, list[str]]:
@@ -215,7 +346,7 @@ def run_preflight(
         files = sorted({str(name) for name in expected_files})
 
     issues: list[PreflightIssue] = []
-    imports = _dotted_imports(artifact)
+    imports, relative_imports = _collect_imports(artifact)
     packages = _declared_packages(artifact)
 
     # --- empty_tree：规划出的文件里没有任何 Python 文件 -------------------
@@ -267,20 +398,56 @@ def run_preflight(
             for name in files
             if str(PurePosixPath(name).parent) not in ("", ".")
         }
-    for module in imports:
-        if "." in module:
-            # 带点的 import 归 flat_package 判据（flat 模式）或由包层级满足
-            # （package_tree 模式），这里不重复报。
-            continue
-        if module in available or module in _KNOWN_EXTERNAL:
-            continue
+    # 本地可按点号路径解析的模块名：``package_tree`` 下 ``from pkg.mod import x``
+    # 由包层级直接满足，不能因为文件表里只有 ``pkg/mod.py`` 就报缺模块。
+    local_dotted = _local_module_names(files)
+
+    reported: set[str] = set()
+
+    def _report_missing(name: str) -> None:
+        if not name or name in reported:
+            return
+        reported.add(name)
+        suggestion = (
+            f"补写 {name}.py，或从产物里去掉对它的依赖"
+            if "." not in name
+            else f"补写 {name.replace('.', '/')}.py，或从产物里去掉对它的依赖"
+        )
         issues.append(
             PreflightIssue(
                 CODE_MISSING_MODULE,
-                f"产物 import 了 {module}，但规划出的文件里没有对应模块",
-                f"补写 {module}.py，或从产物里去掉对它的依赖",
+                f"产物 import 了 {name}，但规划出的文件里没有对应模块",
+                suggestion,
             )
         )
+
+    def _check_import(name: str) -> None:
+        module = str(name or "").strip()
+        if not module or module in reported:
+            return
+        if "." in module:
+            if module in local_dotted:
+                return
+            top = _top_level(module)
+            if mode == LAYOUT_FLAT and top in packages:
+                # 顶层就在声明的包目录里：这类 import 已经由 ``flat_package``
+                # 判据报过，再报一次"缺模块"只是同一处结构缺陷的重复记账。
+                return
+            if top in _KNOWN_EXTERNAL or _module_available(top):
+                return
+            _report_missing(module)
+            return
+        if module in available or module in _KNOWN_EXTERNAL or _module_available(module):
+            return
+        _report_missing(module)
+
+    for module in imports:
+        _check_import(module)
+    for declared, level, module in relative_imports:
+        # 相对导入按文件声明路径解析成绝对名；解析不了就跳过——不猜，也不报。
+        resolved = _resolve_relative(declared, level, module)
+        if resolved:
+            _check_import(resolved)
 
     if not issues:
         return PreflightResult(ok=True, code=CODE_OK, files=files, packages=sorted(packages))

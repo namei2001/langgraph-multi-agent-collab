@@ -87,7 +87,8 @@ DeepSeek-V4.1-Flash-1017；传 `deepseek-v4.1-flash` 会 400。
 
 推理模型的思考Token和正文共用 `max_tokens` 额度，给小了就会"思考吃满、正文为空"：
 
-- `gemini-4-carbon`：实测 reasoning 常 500~700，但也出现过单次吃掉 4093 的情况。
+- gemini 角色（`config.yaml` 现配 `gemini-4-hydrogen`）：实测 reasoning 常 500~700，
+  但也出现过单次吃掉 4093 的情况——那批数据取自同系列的 `gemini-4-carbon`，两者同属推理模型。
 - `deepseek-flash`：更凶。同一道「写 CSV 解析器 + 测试」的题，思考吃掉 14174 tokens
   才肯动笔；配 8192 时 reasoning 正好吃满上限、正文为空，表现为
   `结构化输出解析失败：响应为空`。
@@ -303,10 +304,12 @@ thread 不存在返回 404，已跑完返回 409，避免 `Command(resume=...)` 
 `PATCH /config/models` 按角色改字段：
 
 ```json
-{"role": "gpt", "name": "gpt-6.1-air", "max_tokens": 16384}
+{"role": "gpt", "name": "gpt-6.2-sol", "max_tokens": 16384}
 ```
 
 - 只覆盖请求里显式给出的字段；`base_url` / `api_key_env` 传空串表示删掉该行回落默认值。
+- 可改字段：`name`、`provider`、`base_url`、`api_key_env`、`temperature`、`max_tokens`、
+  `reasoning_effort`、`disable_thinking`、`request_timeout`。
 - 写盘走**行级局部替换**（`config_store.py`），不整份 `safe_dump`，所以 `config.yaml` 里的
   注释与说明得以保留；改完还要过安全网（可被 YAML 解析 + 解析结果与预期字典完全相等），
   不满足就抛错且不落盘。

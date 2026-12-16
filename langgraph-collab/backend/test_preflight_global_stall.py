@@ -310,10 +310,8 @@ def test_swinging_codes_hit_the_guard_without_calling_the_model():
 
 
 def test_narrowed_codes_keep_the_repair_loop_alive():
-    """真子集缩小：全局闸门放行，正常跑一次模型复核。"""
-    models = FakeModels(
-        gpt={RevisedPlan: [RevisedPlan(feedback="继续改 import", patches=[], acceptance=["x"])]}
-    )
+    """真子集缩小：全局闸门放行，由按码闸门接管——仍然不发模型调用。"""
+    models = FakeModels(gpt={})
     node = make_gpt_refine_node(models.gpt, preflight_stall_limit=2, preflight_global_stall_limit=3)
 
     out = node(
@@ -326,17 +324,15 @@ def test_narrowed_codes_keep_the_repair_loop_alive():
         )
     )
 
-    assert models.gpt.call_count == 1
+    assert models.gpt.call_count == 0, "预检阻断已给确定结论，不该再问模型"
     assert out["revised_plan"].route_to == "DEEPSEEK"
     # 按码闸门仍然接管：本轮被预检判结构问题
     assert "结构预检" in out["revised_plan"].reason
 
 
 def test_changed_files_keep_the_repair_loop_alive():
-    """同码但文件集合变了：模型在动产物结构，再给一轮。"""
-    models = FakeModels(
-        gpt={RevisedPlan: [RevisedPlan(feedback="补 __init__.py", patches=[], acceptance=["x"])]}
-    )
+    """同码但文件集合变了：不算全局空转，仍由按码闸门按预检结论处理。"""
+    models = FakeModels(gpt={})
     node = make_gpt_refine_node(models.gpt, preflight_stall_limit=2, preflight_global_stall_limit=3)
 
     out = node(
@@ -349,22 +345,13 @@ def test_changed_files_keep_the_repair_loop_alive():
         )
     )
 
-    assert models.gpt.call_count == 1
+    assert models.gpt.call_count == 0
     assert out["revised_plan"].route_to == "DEEPSEEK"
 
 
 def test_a_passing_round_resets_the_streak():
     """前两轮失败、第三轮通过、第四轮再失败：第四轮从 1 重新数。"""
-    models = FakeModels(
-        gpt={
-            RevisedPlan: [
-                RevisedPlan(feedback="继续修", patches=[], acceptance=["x"]),
-                RevisedPlan(feedback="还在改结构", patches=[], acceptance=["x"]),
-                _pass_verdict(),
-                RevisedPlan(feedback="又不行了", patches=[], acceptance=["x"]),
-            ]
-        }
-    )
+    models = FakeModels(gpt={RevisedPlan: [_pass_verdict()]})
     node = make_gpt_refine_node(models.gpt, preflight_stall_limit=2, preflight_global_stall_limit=3)
 
     first = node(_blocked(preflight_fail_streak=0))
@@ -391,8 +378,9 @@ def test_a_passing_round_resets_the_streak():
     assert third["preflight_fail_streak"] == 0, "通过的那轮必须把连续计数清零"
     assert third["last_preflight_codes"] == []
     assert fourth["preflight_fail_streak"] == 1, "重新失败要从第一轮数起"
-    # 四轮都走了常规复核（预检未达按码阈值、全局闸门也没触发），所以四次调用
-    assert models.gpt.call_count == 4
+    # 前三轮都被预检阻断：直接按预检结论早退，不发模型调用；
+    # 只有第三轮（预检通过）真的走了常规复核，所以只算一次
+    assert models.gpt.call_count == 1
 
 
 def test_no_python_artifact_does_not_advance_the_streak():

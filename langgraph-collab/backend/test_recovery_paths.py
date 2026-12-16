@@ -28,6 +28,7 @@ from graph import (
     make_gemini_plan_node,
     make_gpt_refine_node,
     make_plan_budget_interrupt_node,
+    make_retry_exhausted_interrupt_node,
     make_route_after_approval,
     retry_exhausted_interrupt_node,
     route_after_exhausted,
@@ -266,6 +267,107 @@ def test_retry_exhausted_retry_more_still_extends_fix_budget():
             {"plan": _plan(), "iterations": 3, "extra_retries": 1}
         )
     assert out == {"extra_retries": 3}
+
+
+def test_retry_more_raises_total_round_cap_but_never_lowers_it():
+    """retry_more 追加全局总轮次额度：不够时抬高，够用时一个字段都不多写。
+
+    修复预算（extra_retries）只管单版方案的修复次数；总轮次闸门看的是
+    ``max_total_rounds + extra_total_rounds``。少了后者，人工在超限断点里加的
+    修复轮次会被总轮次闸门立刻拦回同一个断点。
+    """
+    node = make_retry_exhausted_interrupt_node(max_iterations=3, max_total_rounds=2)
+    with mock_interrupt(iter([{"action": "retry_more", "extra_retries": 2}])):
+        out = node({"plan": _plan(), "iterations": 1, "review_rounds": 2, "extra_retries": 0})
+    assert out["extra_retries"] == 2
+    # 上限须不低于 review_rounds + extra = 2 + 2 = 4，当前上限 2 → 补 2 轮。
+    assert out["extra_total_rounds"] == 2
+
+    with mock_interrupt(iter([{"action": "retry_more", "extra_retries": 1}])):
+        already = node(
+            {
+                "plan": _plan(),
+                "iterations": 1,
+                "review_rounds": 2,
+                "extra_retries": 0,
+                "extra_total_rounds": 5,
+            }
+        )
+    # 上限已经足够（7 >= 3）：不得写回一个更小的值（只增不减）。
+    assert "extra_total_rounds" not in already
+
+
+async def test_retry_more_after_total_round_cap_really_runs_extra_rounds():
+    """达到 ``max_total_rounds`` 后 retry_more，必须真的跑满 extra_retries 轮。
+
+    没有 ``extra_total_rounds`` 时，人工加的修复轮次会被总轮次闸门当场拦回
+    同一个断点（review_rounds 仍 >= max_total_rounds）；这条用例钉住"加完预算
+    还能真的走完并收敛"。
+    """
+    models = FakeModels(
+        gemini=[_plan()],
+        gpt={
+            Review: [_review("none")],
+            RevisedPlan: [
+                _fail("EXECUTION_ERROR", "DEEPSEEK"),
+                _fail("EXECUTION_ERROR", "DEEPSEEK"),
+                _fail("EXECUTION_ERROR", "DEEPSEEK"),
+                RevisedPlan(feedback="已达标", patches=[], acceptance=["x"]),
+            ],
+        },
+        deepseek={
+            ExecutionReport: [
+                ExecutionReport(artifact="A1", logs="L", errors="E1"),
+                ExecutionReport(artifact="A3", logs="L", errors="E2"),
+            ],
+            FixReport: [
+                FixReport(
+                    final_artifact="A2",
+                    changelog="未修好",
+                    remaining_errors="E",
+                    verification_passed=False,
+                ),
+                FixReport(
+                    final_artifact="A4",
+                    changelog="修好了",
+                    remaining_errors="",
+                    verification_passed=True,
+                ),
+            ],
+        },
+    )
+    graph = build_graph(
+        *models.as_tuple(),
+        checkpointer=InMemorySaver(),
+        cfg={
+            "workflow": {
+                "max_iterations": 1,
+                "max_local_retries": 0,
+                "max_total_rounds": 2,
+                "max_plan_iterations": 4,
+            },
+            "prompts": {},
+        },
+    )
+    await graph.ainvoke({"messages": [{"role": "user", "content": "需求"}]}, CFG)
+    await graph.ainvoke(Command(resume={"action": "approve"}), CFG)
+
+    # 第 2 轮复核后触及总轮次闸门（review_rounds == max_total_rounds == 2）。
+    snapshot = await graph.aget_state(CFG)
+    assert snapshot.next == ("retry_exhausted_interrupt",)
+    assert snapshot.values["review_rounds"] == 2
+
+    final = await graph.ainvoke(
+        Command(resume={"action": "retry_more", "extra_retries": 2}), CFG
+    )
+    assert "__interrupt__" not in final
+    # 追加的两轮确实跑完了：第 3 轮执行+修复，第 4 轮复核达标收尾。
+    assert final["review_rounds"] == 4
+    assert final["extra_retries"] == 2
+    assert final["extra_total_rounds"] == 2
+    assert final["execution"].errors == ""
+    assert len(models.deepseek.calls_for(ExecutionReport)) == 2
+    assert len(models.deepseek.calls_for(FixReport)) == 2
 
 
 def test_retry_exhausted_retry_more_audits_comment():

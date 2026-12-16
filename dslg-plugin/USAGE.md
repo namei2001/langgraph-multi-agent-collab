@@ -118,7 +118,7 @@ service\run-backend.cmd
 
 ## 二、日常使用完整流程
 
-会话里用自然语言即可驱动这五个工具，下面每个步骤都给了**可直接复制的对话话术**。
+会话里用自然语言即可驱动这六个工具，下面每个步骤都给了**可直接复制的对话话术**。
 
 ### 第 1 步：查看或切换模型配置
 
@@ -127,17 +127,21 @@ service\run-backend.cmd
 > 帮我看看当前协作链路的模型配置。
 
 会返回三个角色（gemini / gpt / deepseek）各自的 `provider`、模型名、`base_url`、`api_key_env`、
-`temperature`、`max_tokens`、`extra_body`，以及每个角色的密钥是否就绪，外加 workflow 默认上限
+`temperature`、`max_tokens`、`extra_body`，以及可选的 `reasoning_effort` / `disable_thinking` /
+`request_timeout` 和每个角色的密钥是否就绪，外加 workflow 默认上限
 （`max_plan_iterations=4`、`max_iterations=3`、`max_local_retries=3`、`max_total_rounds=12`）。
 
 **切换**（`langgraph_collab_set_model`）：指定角色 + 至少一个要改的字段，后端原子写回 `config.yaml`
-并**立即热生效**，后续提交无需重启。
+并**立即热生效**，后续提交无需重启。可改字段：`name`、`provider`、`base_url`、`api_key_env`、
+`temperature`、`max_tokens`、`reasoning_effort`、`disable_thinking`、`request_timeout`。
 
-> 把 gpt 角色换成 gpt-6.1-sol。
+> 把 gpt 角色换成 gpt-6.2-sol。
 
 或更精确：
 
 > 把 deepseek 角色的 max_tokens 调到 32768。
+
+> 把 gemini 角色的 `reasoning_effort` 调成 low（正文为空时先压缩思考量）。
 
 > ⚠️ **推理模型建议保持 `max_tokens ≥ 32768`**（思考段落与正文共用额度，实测有思考吃掉 1.4 万 token
 > 导致正文为空的情况）；后端会在 `max_tokens < 4096` 时返回风险警告。切推理模型前务必留足额度。
@@ -211,6 +215,19 @@ service\run-backend.cmd
 **不恢复图执行**，所以不会触发任何模型调用，也不受模型超时影响。重复调用是幂等的，
 摘要会回 `already_stopped`、释放掉的节点（`released_from`）和 `model_calls: 0`。
 
+### 不确定线程停在哪一步时：`langgraph_collab_state`
+
+`langgraph_collab_state` 是**只读**的：不发模型调用，也不恢复图执行。参数只有 `thread_id`。
+
+返回 `next`（待执行节点，空即流程已结束）、`running`（是否还有请求在驱动这张图）、
+`pending_approval`（是否停在人工断点）、`approval_stage`（`awaiting_human` / `approved` /
+`revision_requested` / `unknown`）与 `values`（计划、审核意见、次数等原始状态）。
+
+典型用法：`approve` 超时、连接中断或返回 409 时，先读它确认线程到底还在跑还是已经停在断点，
+再决定重试、终止还是放着不管——**不要在没核实前重复提交**。
+
+> 帮我看看 `task-001` 现在停在哪一步。
+
 另外，`revise_partial` / `replan_full` / `replan` 提交后，插件会做**有界短轮询**：
 最多只读 `/state` **3 次**（首次立即、之后间隔 800ms），一旦到达人工审批断点、
 产出新计划版本、或离开 `gemini_plan` 就立刻停，并如实写明"查了几次、因为什么停"。
@@ -238,7 +255,7 @@ service\run-backend.cmd
 |---|---|---|
 | 请求失败、提示「请确认后端已在运行」 | 后端进程未启动，或端口不一致 | 跑 `status-backend.ps1` 看端口；用方式 A/B 启动后端，并核对 `cordis.patch.yml` 的 `endpoint` |
 | 返回 `404`，thread_id 不存在 | 用了没提交过的 thread_id | 先 `langgraph_collab_submit` 建任务，再审批 |
-| 返回 `409` | ① 该 thread_id 仍停在断点却重复 submit；② 当前阶段不支持该动作 / 无断点可恢复 | ① 先 `approve` 处理断点，或换新 thread_id；② 看摘要里写明的挂起阶段，改用对应动作 |
+| 返回 `409` | ① 该 thread_id 仍停在断点却重复 submit；② 当前阶段不支持该动作 / 无断点可恢复；③ 该线程正有请求在跑（`code: thread_busy`） | ① 先 `approve` 处理断点，或换新 thread_id；② 看摘要里写明的挂起阶段，改用对应动作；③ 先 `langgraph_collab_state` 看它停在哪，别重复提交 |
 | 返回 `422` | 参数枚举不合法、修改参数为空、或角色配置不合法 | 检查 `action`/`role` 枚举拼写；`set_model` 至少要给一个修改字段 |
 | 返回 `502` | 模型密钥缺失、模型名错误、或推理模型 `max_tokens` 不足 | 用 `get_models` 看密钥就绪与模型名；缺密钥补 `.env`，推理模型调大 `max_tokens` |
 
@@ -252,3 +269,5 @@ service\run-backend.cmd
 3. **切换推理模型时留足 `max_tokens`（建议 ≥ 32768）**——思考与正文共用额度，扣太紧正文会为空。
 4. **切勿在对话或配置文件中暴露明文 API Key**——密钥只放 `backend\.env`，任何工具都不会回显密钥内容。
 5. **改动插件源码后 disable → enable 热重载**，不必重启 DSH；改后端端口记得同步 `cordis.patch.yml`。
+6. **审批请求超时或 409 时先读 `state`**——它只读不发模型调用，能告诉你线程是还在跑、停在断点，
+   还是已经结束，避免盲目重复提交。

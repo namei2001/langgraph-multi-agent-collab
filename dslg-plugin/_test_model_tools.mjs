@@ -55,21 +55,24 @@ const SNAPSHOT = {
   roles: {
     gemini: {
       provider: 'openai',
-      name: 'gemini-4-carbon',
+      name: 'gemini-4-hydrogen',
       base_url: 'https://api.modelgo.ai/v1',
       api_key_env: 'MODELGO_API_KEY',
       key_configured: true,
       temperature: 0.3,
       max_tokens: 32768,
+      reasoning_effort: 'low',
+      request_timeout: 180,
     },
     gpt: {
       provider: 'openai',
-      name: 'gpt-6.1-sol',
+      name: 'gpt-6.2-sol',
       base_url: 'https://api.modelgo.ai/v1',
       api_key_env: 'MODELGO_API_KEY',
       key_configured: true,
       temperature: 0.2,
       max_tokens: 8192,
+      disable_thinking: false,
     },
     deepseek: {
       provider: 'deepseek',
@@ -85,12 +88,18 @@ const SNAPSHOT = {
 // ---------------------------------------------------------------- 注册
 {
   const tools = collect()
-  // 新增 `langgraph_collab_stop` 后注册数是 5；这里断言确切名字而不只数个数，
+  // 新增 `langgraph_collab_stop` 与 `langgraph_collab_state` 后注册数是 6；
+  // 这里断言确切名字而不只数个数，
   // 免得下次增删工具时仅改一个数字就过。
-  check('registers five tools', tools.size === 5, [...tools.keys()].join(','))
+  check('registers six tools', tools.size === 6, [...tools.keys()].join(','))
   check(
     'stop tool registered',
     tools.has('langgraph_collab_stop'),
+    [...tools.keys()].join(','),
+  )
+  check(
+    'state tool registered',
+    tools.has('langgraph_collab_state'),
     [...tools.keys()].join(','),
   )
   check(
@@ -110,12 +119,14 @@ const setModel = tools.get('langgraph_collab_set_model')
   check('get_models sends no body', calls[0]?.body === undefined, String(calls[0]?.body))
   check('get_models ok', result.ok === true && result.status === 'models', result.status)
   check('summary lists all three roles', ['gemini', 'gpt', 'deepseek'].every((r) => result.summary.includes(`${r}:`)))
-  check('summary shows model name', result.summary.includes('gemini-4-carbon'))
+  check('summary shows model name', result.summary.includes('gemini-4-hydrogen'))
   check('summary shows endpoint', result.summary.includes('https://api.modelgo.ai/v1'))
   check('summary shows token budget', result.summary.includes('32768'))
+  check('summary shows reasoning_effort', result.summary.includes('reasoning_effort：low'))
+  check('summary shows request_timeout', result.summary.includes('request_timeout：180 秒'))
   check('summary flags missing key', result.summary.includes('deepseek-flash') && result.summary.includes('DEEPSEEK_API_KEY') && result.summary.includes('未就绪'))
   check('summary marks ready keys', /gemini: [\s\S]*密钥：已就绪/.test(result.summary))
-  check('data keeps raw snapshot', result.data?.roles?.gpt?.name === 'gpt-6.1-sol', result.data?.roles?.gpt?.name)
+  check('data keeps raw snapshot', result.data?.roles?.gpt?.name === 'gpt-6.2-sol', result.data?.roles?.gpt?.name)
   check('no key material leaked', !JSON.stringify(result).includes('sk-'))
   const blocks = getModels.output.render({}, result)
   check('get_models render returns text', blocks.length === 1 && blocks[0].type === 'text' && blocks[0].text.includes('当前模型配置'))
@@ -149,6 +160,80 @@ const setModel = tools.get('langgraph_collab_set_model')
   const { calls } = await callWith(setModel, { role: 'gemini', base_url: '' }, () => ({ status: 200, body: { status: 'updated', role: 'gemini', models: SNAPSHOT, changed_fields: ['base_url'] } }))
   const sent = JSON.parse(calls[0]?.body ?? '{}')
   check('empty string is forwarded (backend deletes the line)', sent.base_url === '', JSON.stringify(sent))
+}
+
+// ---------------------------------------------------------------- 三个新字段
+{
+  const { result, calls } = await callWith(
+    setModel,
+    { role: 'gemini', reasoning_effort: 'low', disable_thinking: true, request_timeout: 300 },
+    () => ({ status: 200, body: { status: 'updated', role: 'gemini', models: SNAPSHOT, changed_fields: ['reasoning_effort', 'disable_thinking', 'request_timeout'], hot_reloaded: true } }),
+  )
+  const sent = JSON.parse(calls[0]?.body ?? '{}')
+  check(
+    'set_model forwards reasoning_effort',
+    sent.reasoning_effort === 'low',
+    JSON.stringify(sent),
+  )
+  check('set_model forwards disable_thinking (false is a value, not a skip)', sent.disable_thinking === true, JSON.stringify(sent))
+  check('set_model forwards request_timeout', sent.request_timeout === 300, JSON.stringify(sent))
+  check('set_model ok with new fields', result.ok === true && result.status === 'updated', result.status)
+  // 只给三个新字段之一也算"有要改的字段"，不能落进 role-only 的拒绝分支。
+  const only = await callWith(setModel, { role: 'gpt', disable_thinking: false }, () => ({ status: 200, body: { status: 'updated', role: 'gpt', models: SNAPSHOT, changed_fields: ['disable_thinking'] } }))
+  const onlySent = JSON.parse(only.calls[0]?.body ?? '{}')
+  check(
+    'disable_thinking=false alone is a real change',
+    only.result.ok === true && onlySent.disable_thinking === false,
+    JSON.stringify(onlySent),
+  )
+}
+
+// ---------------------------------------------------------------- 读状态工具
+{
+  const state = tools.get('langgraph_collab_state')
+  const STATE = {
+    thread_id: 't-state',
+    next: ['human_approval'],
+    running: false,
+    pending_approval: true,
+    approval_stage: 'awaiting_human',
+    values: {
+      plan: { version: 2, goal: '把导出改成流式', steps: [] },
+      review: { approved: true, summary: '方案可行' },
+      plan_iterations: 2,
+      iterations: 1,
+    },
+  }
+  const { result, calls } = await callWith(state, { thread_id: 't-state' }, () => ({ status: 200, body: STATE }))
+  check('state hits GET /state/{thread_id}', calls.length === 1 && calls[0].method === 'GET' && calls[0].url === `${ENDPOINT}/state/t-state`, calls[0]?.url)
+  check('state sends no body', calls[0]?.body === undefined, String(calls[0]?.body))
+  check('state ok carries the raw body', result.ok === true && result.data?.running === false && result.data?.pending_approval === true)
+  check('state status falls back to ok', result.status === 'ok', result.status)
+  check('summary states the stage', result.summary.includes('awaiting_human'), result.summary)
+  check('summary names the next node', result.summary.includes('human_approval'), result.summary)
+  check('summary spells out running=no', result.summary.includes('运行中：否'), result.summary)
+  check('summary spells out pending approval', result.summary.includes('等待人工决策：是'), result.summary)
+  check('summary states the plan version', result.summary.includes('计划 v2'), result.summary)
+  check('summary carries the review verdict', result.summary.includes('方案可行'), result.summary)
+
+  const busy = await callWith(
+    state,
+    { thread_id: 't-state' },
+    () => ({ status: 200, body: { ...STATE, next: ['gpt_review'], running: true, pending_approval: false, approval_stage: 'unknown' } }),
+  )
+  check('running=true is spelled out', busy.result.summary.includes('运行中：是'), busy.result.summary)
+  check('pending_approval=false is spelled out', busy.result.summary.includes('等待人工决策：否'), busy.result.summary)
+
+  const ended = await callWith(
+    state,
+    { thread_id: 't-state' },
+    () => ({ status: 200, body: { ...STATE, next: [], pending_approval: false, approval_stage: 'approved', values: { ...STATE.values, force_stop: true } } }),
+  )
+  check('empty next says the run finished', ended.result.summary.includes('无'), ended.result.summary)
+  check('force_stop is surfaced', ended.result.summary.includes('已被终止'), ended.result.summary)
+
+  const missing = await callWith(state, { thread_id: 'nope' }, () => ({ status: 404, body: { detail: 'thread not found' } }))
+  check('state 404 surfaces as error', missing.result.ok === false && missing.result.summary.includes('404'), missing.result.summary)
 }
 
 // ---------------------------------------------------------------- 参数校验

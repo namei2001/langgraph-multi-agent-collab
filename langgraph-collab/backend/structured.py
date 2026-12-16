@@ -36,6 +36,17 @@ _REASONING_TAGS = ("reasoning", "thinking", "thought", "analysis")
 
 # 顶层 markdown 围栏：``​```json\n{...}\n```​``
 _FENCE_RE = re.compile(r"```[A-Za-z0-9_+.-]*[ \t]*\r?\n(.*?)\r?\n?```", re.S)
+# 整段围栏：开启围栏在行首、闭合围栏独占最后一行，中间不再夹别的文字。
+# ``match`` 与 ``fullmatch`` 的区别在这里是承重的：``match`` 只要开头像围栏就
+# 算命中，会把"围栏 + 尾随说明"整段换掉、或把一个围栏误判成整段包住。
+_FULL_FENCE_RE = re.compile(
+    r"```[A-Za-z0-9_+.-]*[ \t]*\r?\n(?P<body>.*?)\r?\n?```",
+    re.S,
+)
+
+# body 里独占一行的围栏：说明这段文本里其实有多个围栏（或围栏被提前闭合），
+# 此时"整段一个围栏"的前提不成立，``strip_fences`` 必须原样返回。
+_INNER_FENCE_LINE_RE = re.compile(r"^[ \t]*```[ \t]*$", re.M)
 
 
 class StructuredOutputError(RuntimeError):
@@ -96,16 +107,24 @@ def strip_reasoning(text: str) -> str:
 
 
 def strip_fences(text: str) -> str:
-    """若整段被一个 markdown 围栏包住，取出围栏内容；否则原样返回。
+    """若整段被**一个** markdown 围栏包住，取出围栏内容；否则原样返回。
 
-    只在"整段只有一个围栏"时生效：多个围栏意味着响应里混了多份内容，
-    交给后续的 JSON 扫描去挑第一个平衡对象更稳妥。
+    "整段"是 ``fullmatch`` 判出来的：围栏必须从文本开头（忽略前导空白）一直
+    覆盖到文本结尾。只有"整段就这一个围栏"时才剥——响应里混了多份内容（多个
+    围栏），或围栏前后还夹着正文说明时都不剥，交给后续的 JSON 扫描去挑第一个
+    平衡对象更稳妥，也不会把"围栏 + 尾随说明"里的说明整段丢掉。
     """
     if not text:
         return ""
-    matches = _FENCE_RE.findall(text)
-    if len(matches) == 1:
-        return matches[0]
+    stripped = text.strip()
+    match = _FULL_FENCE_RE.fullmatch(stripped)
+    if match:
+        body = match.group("body")
+        # 非贪婪的 body 会把"第一个围栏到最后一个围栏"整段吃进来，于是两个相邻
+        # 围栏也能通过 ``fullmatch``。真正的"整段只有一个围栏"要求 body 里没有
+        # 独占一行的闭合围栏——有就说明响应里混了多份内容，原样返回。
+        if not _INNER_FENCE_LINE_RE.search(body):
+            return body
     return text
 
 
@@ -471,7 +490,27 @@ def invoke_structured(
             f"{type(model).__name__} 既不支持 invoke() 也不支持 with_structured_output()，"
             "无法产出结构化结果"
         )
-    return structured(schema).invoke(messages)
+    # 回退路径同样是一次真实的模型调用，必须记一条账：否则支持 invoke() 的模型
+    # 会被真实计费，而只能走 with_structured_output() 的模型调用在追踪器里查不到。
+    call_id = _new_call_id()
+    started_ms = _now_ms()
+    response = None
+    failure: BaseException | None = None
+    try:
+        response = structured(schema).invoke(messages)
+        return response
+    except BaseException as exc:  # 记录后再原样抛出，绝不吞掉
+        failure = exc
+        raise
+    finally:
+        _report_usage(
+            model=model,
+            call_id=call_id,
+            started_ms=started_ms,
+            message=response,
+            error=failure,
+            session=thread_id,
+        )
 
 
 __all__ = [

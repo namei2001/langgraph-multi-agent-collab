@@ -1,9 +1,10 @@
 # LangGraph 多模型协作（DSH 插件）
 
-把 Gemini→GPT→DeepSeek 协作服务包装成五个 Agent 工具：先规划、再审核、停在人工审批，
+把 Gemini→GPT→DeepSeek 协作服务包装成六个 Agent 工具：先规划、再审核、停在人工审批，
 决策之后才真正执行代码；执行结果由 GPT 复核并按归因自动分流（执行层偏差 → DeepSeek 修复、
 方案层缺陷 → 重规划跳过审核+审批自动返工、前提缺失 → 人工挂起），收敛后交付；
-此外还能查看与在线切换三个角色各自使用的模型。
+此外还能查看与在线切换三个角色各自使用的模型、只读查看某个线程当前停在哪一步，以及
+经控制面直接终止一次运行。
 
 插件本身不含后端，它通过 HTTP 调用同仓库的 Python 服务（`../langgraph-collab/backend`）。
 
@@ -124,10 +125,25 @@
 线程没有挂起点（已跑完或正在跑）时退化为只写 `force_stop`：图内所有路由函数
 都把 `force_stop` 放在首判，正在跑的链路会在下一个节点边界收尾。
 
+### `langgraph_collab_state`
+
+参数：`thread_id`。返回该线程当前的状态快照：
+
+| 字段 | 含义 |
+| --- | --- |
+| `next` | 待执行节点；为空表示流程已结束（要开新任务得用 `submit`） |
+| `running` | 是否还有请求正在驱动这张图。为 `true` 时 `next` 只是此刻的接缝，读不出结论 |
+| `pending_approval` | 是否停在人工断点等决策 |
+| `approval_stage` | 后端算出的阶段：`awaiting_human` / `approved` / `revision_requested` / `unknown` |
+| `values` | 计划、审核意见、规划与执行次数等原始状态 |
+
+**只读**：不发任何模型调用，也不恢复图执行。当 `approve` 超时或连接中断时，先读它，
+再决定要不要重试、终止或放着不管。
+
 ### `langgraph_collab_get_models`
 
 无参数。返回三个角色当前使用的 provider、模型名、端点、`max_tokens`、`temperature`，
-以及密钥是否就绪。
+以及可选的 `reasoning_effort` / `disable_thinking` / `request_timeout`，和密钥是否就绪。
 
 **它不会返回任何密钥内容**——连前缀或末几位都没有，只有环境变量名和"已就绪 / 未就绪"。
 排障也不需要密钥本身。
@@ -136,7 +152,8 @@
 
 参数：`role`（`gemini` / `gpt` / `deepseek`），以及至少一个要改的字段：
 `name`、`provider`（`google` / `openai` / `deepseek`）、`base_url`、`api_key_env`、
-`temperature`（0~2）、`max_tokens`（正整数）。
+`temperature`（0~2）、`max_tokens`（正整数）、`reasoning_effort`（`low` / `medium` / `high`）、
+`disable_thinking`（布尔）、`request_timeout`（秒，大于 0 且不超过 3600）。
 
 | 要点 | 说明 |
 | --- | --- |
@@ -145,6 +162,9 @@
 | 生效方式 | 后端原子写回 `config.yaml` 并重建图，**后续 `/submit` 立即使用新配置**，无需重启 |
 | 新密钥变量未设置 | 只降级这一个角色（调用时报"模型未配置"），其余角色不受影响 |
 | `max_tokens < 4096` | 响应里带警告：推理模型的思考与正文共用额度，实测有思考吃掉 4093 tokens 导致正文为空的情况，建议 ≥ 8192 |
+| `reasoning_effort` | 压缩思考量而不是关掉思考；响应正文为空时先试 `low` |
+| `disable_thinking` | 彻底关掉思考，只在迫不得已要走 `tool_choice` 的回退路径时才该开 |
+| `request_timeout` | 该角色单次请求的超时秒数；过小会在长思考时把请求掐断 |
 
 改动会落盘，所以是持久的；想还原就再用一次 `set_model` 把值改回去。
 
@@ -155,7 +175,8 @@ HTTP 层失败不会抛出，而是返回 `ok: false` 加原文：
 - 后端没启动 → 提示确认 `uvicorn server:app` 已运行；
 - 404 → `thread_id` 不存在，先 `/submit`；
 - 409 → 两种含义：该 `thread_id` 没有待恢复的断点（已结束），**或**它还停在断点上
-  而你重复 `/submit` 了。后者要先 `/approve` 处理断点，或换一个 `thread_id`；
+  而你重复 `/submit` 了；**还有第三种**：该线程正有请求在跑（`code: thread_busy`），
+  此时先读 `langgraph_collab_state` 看它停在哪，不要重复提交；
 - 422 → 参数不合法（例如 `action` 不在枚举内）；
 - 502 → 模型侧调用失败，`detail` 里是原始异常（如推理模型 token 用尽）。
 
@@ -188,16 +209,16 @@ HTTP 层失败不会抛出，而是返回 `ok: false` 加原文：
 ## 自测
 
 ```bash
-# 1) schema 合法性：用 DSH 自己的 assertSupportedJsonSchema 校验五个工具
+# 1) schema 合法性：用 DSH 自己的 assertSupportedJsonSchema 校验六个工具
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_schema_check.mjs"
 
-# 2) 工具单元测试：替身 fetch，钉住 URL/方法/请求体/摘要/错误透传
+# 2) 工具单元测试：替身 fetch，钉住 URL/方法/请求体/摘要/错误透传（56 项断言）
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_model_tools.mjs"
 
-# 3) 断点文案测试：三类断点的 stage/字段组合，钉住标签与可选动作提示
+# 3) 断点文案测试：三类断点的 stage/字段组合，钉住标签与可选动作提示（18 项断言）
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_pending_labels.mjs"
 
-# 3b) 有界短轮询测试：脚本化 /state 序列，钉住三次上限、五种提前退出与假报错核查
+# 3b) 有界短轮询测试：脚本化 /state 序列，钉住三次上限、每种提前退出与假报错核查（23 项断言）
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_bounded_poll.mjs"
 
 # 4) 端到端：需要后台起着 backend/_plugin_e2e_server.py（脚本化假模型）

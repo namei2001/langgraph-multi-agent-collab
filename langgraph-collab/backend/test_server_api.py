@@ -59,7 +59,7 @@ async def app_client(models: FakeModels, tmp_path, monkeypatch, sandbox=None):
     monkeypatch.setattr(server, "build_sandbox", lambda _cfg: sandbox)
 
     server.app.state.model_factory = lambda _cfg: models.as_tuple()
-    server.PENDING.clear()
+    server._reset_thread_state()
     try:
         async with server.app.router.lifespan_context(server.app):
             transport = httpx.ASGITransport(app=server.app)
@@ -75,7 +75,7 @@ async def app_client(models: FakeModels, tmp_path, monkeypatch, sandbox=None):
             pass
         server.app.state.model_errors = {}
         server.app.state.models_error = None
-        server.PENDING.clear()
+        server._reset_thread_state()
 
 
 @pytest.fixture
@@ -234,15 +234,16 @@ async def test_state_endpoint_reports_pending_node(client):
 
 
 async def test_state_pending_approval_follows_checkpoint_not_memory(client):
-    """PENDING 字典被清空后（模拟后端重启），pending_approval 仍须为 True。
+    """pending_approval 只由 checkpointer 的 next 派生，不依赖任何进程内缓存。
 
-    旧实现取 `thread_id in PENDING`：只要进程换过一次、或那一轮走的是 SSE，
-    字典里就没有条目，于是 next 非空却报 pending_approval=False，同一个响应
-    自相矛盾。现在该字段由 checkpointer 的 next 派生，是唯一权威来源。
+    旧实现取 ``thread_id in PENDING``：只要进程换过一次、或那一轮走的是 SSE，
+    那个字典里就没有条目，于是 next 非空却报 pending_approval=False，同一个
+    响应自相矛盾。现在 PENDING 已删除，该字段由 checkpointer 的 next 派生，
+    是唯一权威来源——即便期间线程锁状态被重置（模拟重启）也读得到。
     """
     c, _ = client
     await c.post("/submit", json={"thread_id": "state-restart", "message": "需求"})
-    server.PENDING.clear()
+    server._reset_thread_state()
 
     body = (await c.get("/state/state-restart")).json()
     assert body["next"] == ["human_approval"]
@@ -452,7 +453,10 @@ async def test_stream_events_do_not_emit_done_on_interrupt_path(tmp_path):
     kinds = [f.split("\n")[0].removeprefix("event: ") for f in frames]
     assert "interrupt" in kinds
     assert "done" not in kinds
-    assert "sse-direct" in server.PENDING
+    # 中断的权威记录在 checkpointer 里：next 停在人工断点上，而不再是内存字典
+    snapshot = await graph.aget_state({"configurable": {"thread_id": "sse-direct"}})
+    assert list(snapshot.next) == ["human_approval"]
+    assert not hasattr(server, "PENDING")
 
 
 async def test_stream_events_emit_error_and_no_done_on_exception(tmp_path):

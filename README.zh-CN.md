@@ -4,8 +4,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.13](https://img.shields.io/badge/python-3.13%20tested-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-350%20passed-brightgreen.svg)](#验证)
-[![Release](https://img.shields.io/badge/release-v1.0.0-blue.svg)](https://github.com/namei2001/langgraph-multi-agent-collab/releases/tag/v1.0.0)
+[![Tests](https://img.shields.io/badge/tests-716%20passed-brightgreen.svg)](#验证)
+[![Release](https://img.shields.io/badge/release-v1.2.0-blue.svg)](https://github.com/namei2001/langgraph-multi-agent-collab/releases/tag/v1.2.0)
 
 **三个模型分工规划、审核、落地，全程有人工监督——而且不落到沙箱里真跑通 `pytest`，就不算做完。**
 
@@ -13,7 +13,7 @@
 模型角色，逼每一份产物进隔离沙箱真实执行，并在真正需要人拍板的地方停下来。
 
 交付形态是两件东西：一个长期运行的 FastAPI 后端跑 LangGraph 工作流，以及一个 DSH（DeepSeek
-Harness）插件，把整条链路包装成会话里的四个 Agent 工具。
+Harness）插件，把整条链路包装成会话里的六个 Agent 工具。
 
 ---
 
@@ -173,7 +173,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File service\remove-autostart.ps1
 ### 5. 装 DSH 插件
 
 在 DSH 会话里让 Agent 执行 `plugin_manager install_bundle`，target 填本仓库的 `dslg-plugin`
-目录。装好后四个工具立即可用。
+目录。装好后六个工具立即可用。
 
 ---
 
@@ -183,8 +183,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File service\remove-autostart.ps1
 | --- | --- |
 | `langgraph_collab_submit` | 提交任务（`thread_id` + `message`）。跑到断点后返回计划、审核意见与推荐动作。 |
 | `langgraph_collab_approve` | 在断点做决策，支持下面八种动作。 |
+| `langgraph_collab_stop` | 经控制面终止一次运行：写入 `force_stop` 并释放挂起的断点，**不恢复图执行**，因此不触发任何模型调用，也不会被上游超时卡住。 |
+| `langgraph_collab_state` | 只读查看一个线程的当前状态：`next`、`running`、`pending_approval`、`approval_stage` 及计划/审核值。不发模型调用，也不改动线程。 |
 | `langgraph_collab_get_models` | 查看各角色的 provider / 模型 / 端点 / token 预算 / 密钥是否就绪（**绝不含密钥内容**）。 |
-| `langgraph_collab_set_model` | 改某个角色的模型字段，原子写回并重建图；下次提交立即生效。 |
+| `langgraph_collab_set_model` | 改某个角色的模型字段（`name`、`provider`、`base_url`、`api_key_env`、`temperature`、`max_tokens`、`reasoning_effort`、`disable_thinking`、`request_timeout`），原子写回并重建图；下次提交立即生效。 |
 
 ### 八种审批动作
 
@@ -207,11 +209,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File service\remove-autostart.ps1
 
 ```bash
 cd langgraph-collab/backend
-pytest -v          # 350 passed
+pytest -v          # 716 passed
 ```
 
 全部使用假模型客户端（`fakes.py`）加真实 `pytest` 子进程——不联网、不需要 API 密钥、不花钱。
-15 个文件覆盖路由、沙箱行为、结构化输出解析、HTTP 层、模型配置端点、自启动脚本，以及每个断点
+25 个文件覆盖路由、沙箱行为、结构化输出解析、HTTP 层、模型配置端点、自启动脚本，以及每个断点
 背后的恢复路径。
 
 插件侧校验不需要后端在线：
@@ -222,11 +224,14 @@ cd dslg-plugin
 # schema 合法性：用 DSH 自己的 assertSupportedJsonSchema
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_schema_check.mjs"
 
-# 工具单元测试：替身 fetch（32 项断言）
+# 工具单元测试：替身 fetch（56 项断言）
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_model_tools.mjs"
 
-# 三类断点的展示文案（16 项断言）
+# 三类断点的展示文案（18 项断言）
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_pending_labels.mjs"
+
+# 有界 /state 复读：三次上限与每种提前退出（23 项断言）
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_bounded_poll.mjs"
 ```
 
 需要真后端的端到端脚本：`_e2e.mjs`（33 项断言，配 `backend/_plugin_e2e_server.py`）与

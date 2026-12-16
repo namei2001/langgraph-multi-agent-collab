@@ -3,12 +3,156 @@
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 组织，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-> 仓库目前还没有打过任何 tag。若要把当前状态作为首个发布，
-> 建议版本号 `v1.1.0`（打 tag 命令见文末，需人工确认后再执行）。
+> 远端现有 `v1.0.0` 与 `v1.2.0` 两个 tag。`1.1.0` 只有版本号与变更记录、未打 tag——`1.2.0` 已在它之后
+> 入库，补打会把 tag 指到含 1.2.0 的提交上（见文末「关于 1.1.0 的 tag」）。仓库门面 README 的
+> release 徽章指向 `v1.2.0`。
 
 ## [Unreleased]
 
 （暂无。）
+
+## [1.2.0] - 2026-12-16
+
+本轮做的是「闭环收口」：把状态机里的预算/计数口径收成一处、让结构预检阻断不再白烧一次
+模型调用、给线程加上执行互斥与只读状态查询，并把配置写盘与用量上报的两个静默缺口补上。
+
+### 新增
+
+**P1 · 预算与重置口径收成 helper（`langgraph-collab/backend/graph.py`）**
+
+- `CollaborationState` 新增 `extra_total_rounds`：人工在断点上追加轮次时改成「只增不减的
+  追加额度」，路由判定用 `max_total_rounds + extra_total_rounds` 作为实际上限。此前
+  `max_total_rounds` 是被硬闸门按原值判的，人加了预算会立刻被同一个断点再拦一次。
+- 新增 `_plan_budget_remaining()` / `_total_round_budget()` / `_extra_total_rounds_fields()` /
+  `_retry_more_total_fields()` / `_preflight_reset_fields()`，规划预算、总轮次预算、结构预检
+  计数三处判据统一走它们，避免同一份状态在两个地方判出不同结论。
+- 新增 `_gate_delta_for_interrupt(state, decision, *, promote="")`：各人干预断点的门禁变更
+  语义统一（只有明确放行 `execute` 才把本轮备注升级成跨版门禁）。
+- `make_plan_budget_interrupt_node(max_iterations=3, max_total_rounds=12)`、
+  `make_retry_exhausted_interrupt_node(...)`、`make_human_escalation_node(max_total_rounds=12,
+  max_iterations=3)` 都接受总轮次上限；增加规划预算 / 返工 / 重试时同步抬高总轮次上限，
+  并清掉上一版的 `extra_retries` 与预检计数。
+- `make_deepseek_execute_node`：只在本轮确实是重试时才注入失败摘要；新一轮执行作废上一轮的
+  修复/修订结论，避免 `_get_current_errors` 继续报上一版方案的错。
+
+**P2 · 结构预检不再白烧调用（`preflight.py` / `structured.py` / `artifact_files.py` / `graph.py`）**
+
+- `preflight.py`：import 收集从「整份文本正则」改为 **AST 级分析**（`_ast_imports` /
+  `_collect_imports` / `_python_sources`），只看 Python 源码块；相对导入按声明路径用
+  `_resolve_relative` 归一化；可选模块判定改用 `importlib.util.find_spec`（包 try/except），
+  新增 `_local_module_names` / `_module_available`。flat 模式下带点的模块归 `flat_package`，
+  不再与 missing_module 重复报。
+- `structured.py`：`strip_fences` 改为 `fullmatch` 判「整段被一个围栏包住」，并检测 body 里
+  独占一行的闭合围栏（`_INNER_FENCE_LINE_RE`）——两个相邻围栏不会被非贪婪匹配误并成一个；
+  围栏前后带正文说明的响应不再被剥掉说明。
+- `structured.py`：`invoke_structured` 的 `with_structured_output` 回退路径补齐用量记账
+  （`_new_call_id` / `_now_ms` / `_report_usage`），异常原样抛出。
+- `artifact_files.py`：`_FENCE_RE` 的开启与闭合两端都锚到行首/行尾（`re.S | re.M`），源码里
+  的 `s = "```"` 不再被当成闭合围栏把代码截断；新增 `_normalize_jammed_fences` 处理
+  「闭合与开启写在同一行」的产物；`extract_blocks` 在「围栏块全是非 Python 且无路径标签」时
+  先剥掉非 Python 围栏（`_strip_non_python_fences`）再回落无围栏文本解析；`plan_files` 的
+  「单模块推断」改为只数 Python 源码块，数据文件（.json/.sql）不再把 `solution.py` 挤成
+  `module_1.py`。
+- `graph.py` `make_gpt_refine_node`：**任何**结构预检阻断都直接按预检结论早退（耗尽 → 交人工，
+  未耗尽 → 打回执行层修结构），本轮一次模型调用都不发；两道计数器仍同步推进，`active_gates`
+  照旧透传。
+
+**P3 · 控制面互斥与只读状态（`server.py` / `config_store.py` / `usage_reporter.py`）**
+
+- per-thread 执行锁：`_THREAD_LOCKS` / `ACTIVE_THREADS` / `_enter_thread` / `_release_thread` /
+  `thread_busy`；`/submit`、`/approve`、`/retry`、`/stream-workflow`、`/resume-workflow` 持锁，
+  持锁期间再进来立刻 409（`code: thread_busy`，带 `next` 与「先读 /state，要终止用 /stop」的提示）。
+  **`/stop` 刻意不进这把锁**：它只做一次 `aupdate_state` 控制面写入，running 时照样能写
+  `force_stop`，否则「上游超时后停不下来」那个问题会原样复现。
+- 新增 `POST /retry`（`RetryRequest`）：从**非中断节点**恢复重跑（上一轮调用中途结束的线程）。
+  `/approve` 只对停在人工断点的线程做 resume，撞到非中断节点返回 409 并指向 `/retry`；
+  `/retry` 反过来拒绝人工断点，不替人做决定。两侧共用 `_interrupt_gate` /
+  `_non_interrupt_node_response`。
+- `HUMAN_INTERRUPT_NODES = frozenset({"human_approval", "plan_budget_interrupt",
+  "human_escalation", "retry_exhausted_interrupt"})`，`_approval_stage_of` 改用这个集合
+  （原来只三元素，漏了 `retry_exhausted_interrupt`），`pending_approval` 的判据收窄为「next
+  落在人工断点上」。
+- `GET /state/{thread_id}` 新增 `running`（来自 `thread_busy`）：调用方据此区分「停在断点等人」
+  与「还在跑、别重复驱动」。
+- `PATCH /config/models` 新增 `reasoning_effort`（low/medium/high）、`disable_thinking`、
+  `request_timeout`（>0 且 ≤3600）三个可改字段，`describe_models` 同步回显；写盘 + 重建图
+  加 `_CONFIG_PATCH_LOCK` 串行化，两个并发 PATCH 不会再交错替换 `app.state.graph`。
+- Postgres checkpointer 分支补 `JsonPlusSerializer(allowed_msgpack_modules=SCHEMAS_ALLOWLIST)`，
+  与 sqlite 分支一致（严格模式下不登记会被拒）。
+- lifespan 统一走 `_shutdown_usage_reporter(timeout=2.0)` 排空 outbox；新增
+  `usage_reporter.peek_reporter()`（没建过就返回 `None`，不为排空新建后台线程）；
+  `data_dir()` 解析顺序变为 `DSH_USAGE_DIR` → `DSH_PROFILE_DIR/api-usage-tracker` →
+  `~/.deepseek-harness`。
+- `config_store._entry_lines`：空映射渲染成 `key: {}`、空列表 `key: []`——走 `yaml.safe_dump`
+  会得到别的形态、走 `_format_scalar` 会变成字符串，两种都不是映射。
+
+**P4 · 插件侧（`dslg-plugin/index.js`）**
+
+- 新增第六个工具 `langgraph_collab_state`：只读查看某线程的 `next` / `running` /
+  `pending_approval` / `approval_stage` / `values`，`describeState` 把三个布尔字段写成中文句子。
+- `readSnapshot` 增 `running`，新增 `PLANNING_NODES` 与 `stillInPlanning()`：`pollStateBounded`
+  的阶段判定从「没停在人工断点、也不在 gemini_plan」改成「还在规划链上或仍在 running」，
+  重新规划经过 `gpt_review` / `human_approval` 不再被误读成「已离开规划阶段」；
+  `describeRecheck` 的 exhausted 文案跟着快照走。
+- `langgraph_collab_set_model` 的参数 schema 与 `describeRole` 对齐三个新字段；模型名示例
+  更新为 `gemini-4-hydrogen`。
+- `describePending` 的 `human_escalation` 补上 `retry`（`retry_exhausted_interrupt` 本来就有）。
+
+### 测试
+
+- 新增 `langgraph-collab/backend/test_thread_execution_lock.py`（14 例）：持锁即 409、
+  busy 响应体（`code: thread_busy`、`next`、提示文案）、`/stop` 在 running 时仍能写
+  `force_stop`、`_reset_thread_state` 清两个容器、`thread_busy` 只读判定。
+- `test_models_endpoint.py` 31 例：参数化的 `reasoning_effort`/`disable_thinking`/`request_timeout`
+  写入、越界 timeout 与非法 effort 被 422 拒、`describe_models` 回显。
+- `test_recovery_paths.py` 30 例：`retry_more` 抬高总轮次上限且从不下调、超上限后确实多跑轮次。
+- `test_preflight.py`（33 例）与 `test_preflight_global_stall.py`（20 例）：预期改到「预检阻断
+  不发模型调用」，摆动/缩小/换码三条负控仍然保留。
+- `test_server_api.py` 30 例：`/retry` 与 `/approve` 的互相拒绝、`/state.running`、
+  `thread_busy` 409。
+- 后端全量：**716 passed**（本轮起点 694），25 个测试文件。
+- 插件侧（`ELECTRON_RUN_AS_NODE` + DSH 自带 node）：`_test_model_tools.mjs` 56/56、
+  `_test_bounded_poll.mjs` 23 passed（新增 running / 规划链两阶段用例）、
+  `_test_pending_labels.mjs` 18/18、`_test_stopped_status.mjs` 10/10、
+  `_test_gate_echo.mjs` 7/7、`_schema_check.mjs` 全部通过（含「approve.action 枚举与 backend
+  Literal 一致」）。
+
+### 文档
+
+- `README.md` / `README.zh-CN.md`：Tests 徽章 350 → 716、工具数四 → 六、工具表补
+  `langgraph_collab_stop` 与 `langgraph_collab_state` 两行、`set_model` 行列出全部可改字段、
+  pytest 说明改 716 / 25 files、插件自测段落更新断言数与 `_test_bounded_poll.mjs`。
+- `langgraph-collab/backend/README.md`：可改字段清单、模型名示例改 `gemini-4-hydrogen` /
+  `gpt-6.2-sol`、推理 token 实测段落标注数据来源。
+- `dslg-plugin/README.md` / `USAGE.md`：`langgraph_collab_state` 全节、`/stop` 与第三种 409
+  （`code: thread_busy`）的处置、`set_model` 三个新字段、第 6 条最佳实践；`.env.example`
+  样例模型名同步为 `gemini-4-hydrogen` / `gpt-6.2-sol`。
+
+### 兼容性与运维注意
+
+- **接口只增不改**：新增 `POST /retry`；`GET /state` 多一个 `running`；`PATCH /config/models`
+  多三个可选字段；`/approve` 对非中断节点返回 409 + 指路 `/retry`（此前这一路径会被静默当成
+  一次无效果 resume）。
+- **新增 409 语义**：`code: thread_busy`，表示该线程正被另一条请求驱动。客户端应先
+  `GET /state` 而不是重复提交；`/stop` 不受这把锁限制，随时可用。
+- **`pending_approval` 语义收窄**：现在只表示「停在人工断点等人拍板」。挂在 `deepseek_execute`
+  之类工作节点上的线程不再报 `pending_approval`。
+- **预检阻断不再调模型**：结构预检失败的那一轮从「再问一次模型」改为直接按预检结论分流，
+  失败轮次的 `review_rounds` / 计数器推进口径同轮内保持一致；模型调用次数下降是预期行为。
+- **后端需重启生效**，插件改动需重启 DSH 会话才会重新注册工具（现在会多出第六个工具
+  `langgraph_collab_state`）。
+
+### 本版的 tag（已执行）
+
+`v1.2.0` 是指向本版发布提交的附注 tag（annotated），与 `v1.0.0` 采用同一种 tag 形态，已随本版
+一起推送到远端。当时的命令：
+
+```powershell
+cd <repo-dir>
+git tag -a v1.2.0 -m "v1.2.0: 预检早退不烧调用、线程执行互斥、只读 state 与 /retry 恢复"
+git push origin main
+git push origin v1.2.0
+```
 
 ## [1.1.0] - 2026-12-09
 
@@ -223,10 +367,8 @@
 - `c69fdd3` 修复人工审批被静默旁路与预算耗尽后无法继续规划
 - `15212e2` / `2947841` / `19a3fc9` 等文档与双语门面重构
 
-### 建议的打 tag 命令（未执行，待确认）
+### 关于 1.1.0 的 tag（已过期，未执行）
 
-```powershell
-cd <repo-dir>
-git tag -a v1.1.0 -m "v1.1.0: 包层级落盘、预检全局防空转、门禁条目级撤销、审批 stop 修复"
-git push origin v1.1.0
-```
+`1.1.0` 是 `772fa2a` 这一提交落盘的版本号，远端从未为它打过 tag。既然 `1.2.0` 已在它之后
+入库，补打 `v1.1.0` 会把 tag 指到包含 1.2.0 的提交上，与内容不符；若确需逐版本 tag，只能
+从 `772fa2a` 补打。本轮只打了 `v1.2.0`（附注 tag，指向 `7067e31`）。

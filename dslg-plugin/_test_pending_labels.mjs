@@ -120,6 +120,14 @@ const check = (name, ok, detail) => {
     iterations: 1,
   })
   check('human_escalation 仍显示归因与 replan', summary.includes('AMBIGUOUS_INPUT') && summary.includes('replan'), '')
+  // 三个可选动作都要出现在文案里：只写 replan/stop 会把"补充前提后照原方案继续"
+  // 这条最省事的路藏起来，而它正是后端 retry 分支真实做的事。
+  check('human_escalation 提示包含 retry', summary.includes('retry'), '')
+  check(
+    'human_escalation 提示包含 stop',
+    summary.includes('stop'),
+    '',
+  )
 }
 
 const failed = results.filter((r) => !r.ok)
