@@ -465,27 +465,192 @@ def _reset_thread_state() -> None:
     _THREAD_OWNERS.clear()
 
 
-async def _guarded_stream(thread_id: str, frames):
+async def _guarded_stream(thread_id: str, frames, *, recheck=None):
     """持锁迭代 SSE 帧，任何出口（含客户端断开）都释放执行权。
 
     锁在生成器真正开始迭代时才取：``StreamingResponse`` 可能还没被消费就结束，
     在端点里先取锁会让那条路径把锁带走。
+
+    ``recheck`` 是取得执行权之后、开始驱动图之前的权威复核（见
+    ``_stream_start_recheck`` / ``_stream_resume_recheck``）。端点里的预检发生在
+    锁外，只能用来在极常见的情形下省一次取锁；真正决定"能不能驱动图"的是这里的
+    复核。复核不通过时推一个携带 ``code`` 的 error 帧后直接结束——响应头早已随
+    第一次迭代发出，改不了状态码，但绝不能照样驱动图。
+
+    **残余标签歧义**：预检与取锁之间如果发生了别的请求，预检看到的
+    ``awaiting_human``/``thread_busy`` 标签可能已经不是最新事实。它只影响已返回的
+    SSE 响应里 error 帧的文案，不会让被拒绝的请求执行任何节点。
     """
     token = await _hold_thread(thread_id)
     if token is None:
         # 端点已做过一次"是否被占用"的预检，这里只剩极窄的竞争窗口；
         # 如实推一个 error 帧，而不是静默让两条执行并存。
         payload = json.dumps(
-            {"message": f"thread_id={thread_id} 正在执行中，已拒绝重复驱动", "type": "ThreadBusy"},
+            {
+                "message": f"thread_id={thread_id} 正在执行中，已拒绝重复驱动",
+                "type": "ThreadBusy",
+                "code": "thread_busy",
+            },
             ensure_ascii=False,
         )
         yield f"event: error\ndata: {payload}\n\n"
         return
     try:
+        if recheck is not None:
+            problem = await recheck()
+            if problem is not None:
+                payload = json.dumps(problem, ensure_ascii=False)
+                yield f"event: error\ndata: {payload}\n\n"
+                return
         async for frame in frames:
             yield frame
     finally:
         _release_thread(thread_id, token)
+
+
+async def _awaiting_human_response(thread_id: str, next_nodes: list[str], hint: str) -> JSONResponse:
+    """线程停在人工断点上时 start 端点的统一拒绝响应。"""
+    return JSONResponse(
+        status_code=409,
+        content={
+            "status": "error",
+            "code": "awaiting_human",
+            "detail": (
+                f"thread_id={thread_id} 已停在待恢复的断点上"
+                f"（next={next_nodes}），请先用 {hint} 处理该断点"
+                "，或换一个 thread_id 发起新任务"
+            ),
+            "next": next_nodes,
+        },
+    )
+
+
+async def _start_conflict(request: Request, thread_id: str, *, hint: str) -> JSONResponse | None:
+    """start 端点（/submit、/stream-workflow）的锁外预检：返回 None 才能继续。
+
+    顺序：**先看执行权，再看断点**。真正正在执行的线程立即 409 ``thread_busy``；
+    没有任何请求在驱动它时，才去读 checkpoint 区分"停在人工断点"（409
+    ``awaiting_human``）与"停在非中断工作节点"（409 ``not_an_interrupt``）。
+
+    为什么先看执行权：执行中的 checkpoint 正在变化（``/approve`` 刚启动、
+    ``next`` 还没从 ``human_approval`` 改写成下一个节点），拿它去套
+    ``not_an_interrupt`` 的判据会把"正在跑"误报成"断点损坏"，那是个假错误。
+    busy-2 契约（停在人工断点、被占用的线程上 ``/stream-workflow`` 仍回
+    ``awaiting_human``）在这里由第二次快照读满足：只有确认**没有真实执行**
+    时才读快照，故标签不来自变化中的 checkpoint。
+
+    这里读到的一切都只用于生成错误响应，**绝不授权执行**——真正决定能否驱动图
+    的是拿到执行锁之后的锁内复核（``_lock_scoped_conflict``）。
+    """
+    if thread_busy(thread_id):
+        next_nodes = await _next_nodes_safe(request, thread_id)
+        if next_nodes is not None and any(n in HUMAN_INTERRUPT_NODES for n in next_nodes):
+            return await _awaiting_human_response(thread_id, next_nodes, hint)
+        return _thread_busy_response(thread_id)
+    return await _snapshot_conflict(request, thread_id, hint=hint)
+
+
+async def _next_nodes_safe(request: Request, thread_id: str) -> list[str] | None:
+    """只用于错误响应分支产文的快照读：读不到就返回 None。"""
+    try:
+        snapshot = await _pending_state(request, thread_id)
+    except Exception:  # noqa: BLE001 - 读不到快照就按 thread_busy 报，绝不误报 not_an_interrupt
+        return None
+    return list(getattr(snapshot, "next", ()) or ())
+
+
+async def _snapshot_conflict(request: Request, thread_id: str, *, hint: str) -> JSONResponse | None:
+    """线程未被占用时，按 checkpoint 的 next 拒绝重复启动。"""
+    snapshot = await _pending_state(request, thread_id)
+    next_nodes = list(getattr(snapshot, "next", ()) or ())
+    if any(node in HUMAN_INTERRUPT_NODES for node in next_nodes):
+        return await _awaiting_human_response(thread_id, next_nodes, hint)
+    if next_nodes:
+        return _non_interrupt_node_response(thread_id, next_nodes)
+    return None
+
+
+async def _lock_scoped_conflict(
+    request: Request, thread_id: str, *, hint: str
+) -> JSONResponse | None:
+    """持锁后的权威复核：决定能不能驱动图，必须用锁内读到的快照。"""
+    return await _snapshot_conflict(request, thread_id, hint=hint)
+
+
+async def _retry_conflict(request: Request, thread_id: str) -> JSONResponse | None:
+    """``/retry`` 的冲突校验：返回 None 才能恢复重跑。
+
+    仅用于判断"这条线程能不能用 retry 恢复"：不存在（404）、已无待执行节点
+    （409）、停在人工断点上（409 awaiting_human，不能拿 retry 绕过审批）。
+    锁外预检与锁内复核走同一份判据，后者才是权威。
+    """
+    snapshot = await _pending_state(request, thread_id)
+    next_nodes = list(getattr(snapshot, "next", ()) or ())
+    values = getattr(snapshot, "values", None) or {}
+    if not values:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "status": "error",
+                "detail": f"thread_id={thread_id} 不存在，请先调用 /submit 或 /stream-workflow",
+            },
+        )
+    if not next_nodes:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "status": "error",
+                "detail": (
+                    f"thread_id={thread_id} 已经没有待执行的节点（流程已结束），"
+                    "没有可恢复重跑的部分；要开新任务请用 /submit"
+                ),
+                "next": [],
+            },
+        )
+    if any(node in HUMAN_INTERRUPT_NODES for node in next_nodes):
+        return JSONResponse(
+            status_code=409,
+            content={
+                "status": "error",
+                "code": "awaiting_human",
+                "detail": (
+                    f"thread_id={thread_id} 停在人工断点上（next={next_nodes}），"
+                    "请用 /approve 处理该断点，/retry 不会替人做决定"
+                ),
+                "next": next_nodes,
+            },
+        )
+    return None
+
+
+async def _stream_start_recheck(request: Request, thread_id: str) -> dict | None:
+    """``/stream-workflow`` 取得执行权后的复核（推 error 帧，不驱动图）。"""
+    problem = await _snapshot_conflict(request, thread_id, hint="/resume-workflow")
+    if problem is None:
+        return None
+    status = problem.status_code
+    body = json.loads(problem.body.decode("utf-8"))
+    return {
+        "message": body.get("detail", ""),
+        "type": "ThreadBusy",
+        "code": body.get("code") or ("thread_busy" if status == 409 else "conflict"),
+        "thread_id": thread_id,
+    }
+
+
+async def _stream_resume_recheck(request: Request, thread_id: str) -> dict | None:
+    """``/resume-workflow`` 取得执行权后的复核（推 error 帧，不驱动图）。"""
+    snapshot = await _pending_state(request, thread_id)
+    problem = _interrupt_gate(snapshot, thread_id)
+    if problem is None:
+        return None
+    body = json.loads(problem.body.decode("utf-8"))
+    return {
+        "message": body.get("detail", ""),
+        "type": "ThreadBusy",
+        "code": body.get("code") or "conflict",
+        "thread_id": thread_id,
+    }
 
 
 def _thread_busy_response(thread_id: str) -> JSONResponse:
@@ -1071,36 +1236,26 @@ async def patch_models(req: ModelPatchRequest, request: Request):
 
 @app.post("/submit")
 async def submit(req: SubmitRequest, request: Request):
-    """发起协作任务；停在人工审批时返回 pending_approval。"""
+    """发起协作任务；停在人工审批时返回 pending_approval。
+
+    并发语义分两层：锁外预检只负责"早拒绝"（省一次取锁）；真正决定能不能驱动
+    图的是取得执行锁之后的锁内复核（``_lock_scoped_conflict``）。两者都读
+    checkpoint，但只有后者在"没有别的请求在驱动这条线程"的前提下读取，因此不会
+    把执行中变化中的 checkpoint 当成断点判据。
+    """
     graph = _get_graph(request)
     if graph is None:
         return _graph_unavailable_response(request)
 
-    snapshot = await _pending_state(request, req.thread_id)
-    next_nodes = list(getattr(snapshot, "next", ()) or ())
-    if any(node in HUMAN_INTERRUPT_NODES for node in next_nodes):
-        # 已经停在人工断点上：新任务会被 LangGraph 并入旧状态并原样返回上一次的
-        # 审批载荷——调用方会误以为自己提交的任务已经规划好了。直接拒绝。
-        return JSONResponse(
-            status_code=409,
-            content={
-                "status": "error",
-                "code": "awaiting_human",
-                "detail": (
-                    f"thread_id={req.thread_id} 已停在待恢复的断点上"
-                    f"（next={next_nodes}），请先用 /approve 处理该断点"
-                    "，或换一个 thread_id 提交新任务"
-                ),
-                "next": next_nodes,
-            },
-        )
-    if next_nodes:
-        # 停在非中断节点（上一轮调用于是中途结束）。这条线程还没收尾，新需求写进去
-        # 会和半截状态混在一起；要用这条线程继续，走 /retry 恢复重跑。
-        return _non_interrupt_node_response(req.thread_id, next_nodes)
+    precheck = await _start_conflict(request, req.thread_id, hint="/approve")
+    if precheck is not None:
+        return precheck
 
     try:
         async with _thread_execution(req.thread_id):
+            in_lock = await _lock_scoped_conflict(request, req.thread_id, hint="/approve")
+            if in_lock is not None:
+                return in_lock
             config = {"configurable": {"thread_id": req.thread_id}}
             try:
                 result = await _run_graph_protected(
@@ -1119,7 +1274,7 @@ async def submit(req: SubmitRequest, request: Request):
                     content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
                 )
     except ThreadBusy:
-        return _thread_busy_response(req.thread_id)
+        return await _start_busy_response(request, req.thread_id)
 
     payloads = _extract_interrupt_payloads(result)
     if payloads:
@@ -1127,12 +1282,29 @@ async def submit(req: SubmitRequest, request: Request):
     return _format_done_response(result)
 
 
+async def _start_busy_response(request: Request, thread_id: str) -> JSONResponse:
+    """start 端点在取锁失败时的响应：人工断点仍报 awaiting_human，其余报 busy。"""
+    next_nodes = await _next_nodes_safe(request, thread_id)
+    if next_nodes is not None and any(n in HUMAN_INTERRUPT_NODES for n in next_nodes):
+        return await _awaiting_human_response(thread_id, next_nodes, "/approve")
+    return _thread_busy_response(thread_id)
+
+
 @app.post("/approve")
 async def approve(req: ApproveRequest, request: Request):
-    """恢复人工审批：approve 放行 / revise_partial 局部微调 / replan_full 方向重构。"""
+    """恢复人工审批：approve 放行 / revise_partial 局部微调 / replan_full 方向重构。
+
+    resume/control 端点的并发顺序与 start 端点相反：**先判执行权**。真正正在
+    执行的线程立即 409 ``thread_busy``，且在判 busy 之前不读可能正在变化的
+    checkpoint、不调用 ``_non_interrupt_node_response``——否则会把"正在跑"误报
+    成 ``not_an_interrupt``。
+    """
     graph = _get_graph(request)
     if graph is None:
         return _graph_unavailable_response(request)
+
+    if thread_busy(req.thread_id):
+        return _thread_busy_response(req.thread_id)
 
     snapshot = await _pending_state(request, req.thread_id)
     rejection = _interrupt_gate(snapshot, req.thread_id)
@@ -1164,6 +1336,11 @@ async def approve(req: ApproveRequest, request: Request):
 
     try:
         async with _thread_execution(req.thread_id):
+            # 锁内重读：锁外读到的 snapshot 只用于早拒绝，不能授权状态变更。
+            in_lock = await _pending_state(request, req.thread_id)
+            rejection = _interrupt_gate(in_lock, req.thread_id)
+            if rejection is not None:
+                return rejection
             config = {"configurable": {"thread_id": req.thread_id}}
             try:
                 result = await _run_graph_protected(
@@ -1208,46 +1385,21 @@ async def retry(req: RetryRequest, request: Request):
     if graph is None:
         return _graph_unavailable_response(request)
 
-    snapshot = await _pending_state(request, req.thread_id)
-    next_nodes = list(getattr(snapshot, "next", ()) or ())
-    values = getattr(snapshot, "values", None) or {}
-    if not values:
-        return JSONResponse(
-            status_code=404,
-            content={
-                "status": "error",
-                "detail": f"thread_id={req.thread_id} 不存在，请先调用 /submit 或 /stream-workflow",
-            },
-        )
-    if not next_nodes:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "status": "error",
-                "detail": (
-                    f"thread_id={req.thread_id} 已经没有待执行的节点（流程已结束），"
-                    "没有可恢复重跑的部分；要开新任务请用 /submit"
-                ),
-                "next": [],
-            },
-        )
-    if any(node in HUMAN_INTERRUPT_NODES for node in next_nodes):
-        # 停在人工断点上时不能拿 retry 绕过审批：那等于替人做了决定。
-        return JSONResponse(
-            status_code=409,
-            content={
-                "status": "error",
-                "code": "awaiting_human",
-                "detail": (
-                    f"thread_id={req.thread_id} 停在人工断点上（next={next_nodes}），"
-                    "请用 /approve 处理该断点，/retry 不会替人做决定"
-                ),
-                "next": next_nodes,
-            },
-        )
+    # resume/control 端点统一先判执行权：真正在执行中的线程立即 409 thread_busy，
+    # 判 busy 之前不去读可能正在变化的 checkpoint。
+    if thread_busy(req.thread_id):
+        return _thread_busy_response(req.thread_id)
+
+    precheck = await _retry_conflict(request, req.thread_id)
+    if precheck is not None:
+        return precheck
 
     try:
         async with _thread_execution(req.thread_id):
+            # 锁内重读并重新校验：锁外预检不能授权状态变更。
+            in_lock = await _retry_conflict(request, req.thread_id)
+            if in_lock is not None:
+                return in_lock
             config = {"configurable": {"thread_id": req.thread_id}}
             try:
                 result = await _run_graph_protected(graph.ainvoke(None, config))
@@ -1521,32 +1673,20 @@ async def stream_workflow(req: StartRequest, request: Request):
     if graph is None:
         return _graph_unavailable_response(request)
 
-    snapshot = await _pending_state(request, req.thread_id)
-    next_nodes = list(getattr(snapshot, "next", ()) or ())
-    if any(node in HUMAN_INTERRUPT_NODES for node in next_nodes):
-        return JSONResponse(
-            status_code=409,
-            content={
-                "status": "error",
-                "code": "awaiting_human",
-                "detail": (
-                    f"thread_id={req.thread_id} 已停在待恢复的断点上"
-                    f"（next={next_nodes}），请先用 /resume-workflow 处理该断点"
-                    "，或换一个 thread_id 发起新任务"
-                ),
-                "next": next_nodes,
-            },
-        )
-    if next_nodes:
-        return _non_interrupt_node_response(req.thread_id, next_nodes)
-
-    if thread_busy(req.thread_id):
-        return _thread_busy_response(req.thread_id)
+    precheck = await _start_conflict(request, req.thread_id, hint="/resume-workflow")
+    if precheck is not None:
+        return precheck
 
     initial_input = {"messages": [HumanMessage(content=req.message)]}
+
+    async def _recheck():
+        return await _stream_start_recheck(request, req.thread_id)
+
     return StreamingResponse(
         _guarded_stream(
-            req.thread_id, stream_graph_events(graph, initial_input, req.thread_id)
+            req.thread_id,
+            stream_graph_events(graph, initial_input, req.thread_id),
+            recheck=_recheck,
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -1555,23 +1695,32 @@ async def stream_workflow(req: StartRequest, request: Request):
 
 @app.post("/resume-workflow")
 async def resume_workflow(req: ResumeRequest, request: Request):
-    """SSE：从断点恢复（放行 / 微调 / 重构），后续节点事件照常推送。"""
+    """SSE：从断点恢复（放行 / 微调 / 重构），后续节点事件照常推送。
+
+    resume/control 端点先判执行权：线程正在执行时立即 409 ``thread_busy``，
+    不去读可能正在变化的 checkpoint（否则会把"正在跑"误报成
+    ``not_an_interrupt``）。真正的权限判定在取得执行锁之后（``_stream_resume_recheck``）。
+    """
     graph = _get_graph(request)
     if graph is None:
         return _graph_unavailable_response(request)
+
+    if thread_busy(req.thread_id):
+        return _thread_busy_response(req.thread_id)
 
     snapshot = await _pending_state(request, req.thread_id)
     rejection = _interrupt_gate(snapshot, req.thread_id)
     if rejection is not None:
         return rejection
 
-    if thread_busy(req.thread_id):
-        return _thread_busy_response(req.thread_id)
+    async def _recheck():
+        return await _stream_resume_recheck(request, req.thread_id)
 
     return StreamingResponse(
         _guarded_stream(
             req.thread_id,
             stream_graph_events(graph, Command(resume=req.resume), req.thread_id),
+            recheck=_recheck,
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

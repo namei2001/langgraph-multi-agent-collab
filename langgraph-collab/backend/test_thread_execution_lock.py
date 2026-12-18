@@ -264,3 +264,181 @@ async def test_reset_thread_state_clears_locks(client):
     assert "busy-6" not in server._THREAD_LOCKS
     r = await c.post("/submit", json={"thread_id": "busy-6", "message": "需求"})
     assert r.status_code == 200, r.text
+
+
+# ------------------------------------------------- Phase 1a：先判执行权再判断点
+
+
+class _CountingGraph:
+    """包住编译好的图，统计真正启动了图执行（ainvoke / astream）的次数。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.invocations = 0
+        self.streams = 0
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    async def ainvoke(self, *args, **kwargs):
+        self.invocations += 1
+        return await self._inner.ainvoke(*args, **kwargs)
+
+    def astream(self, *args, **kwargs):
+        self.streams += 1
+        return self._inner.astream(*args, **kwargs)
+
+
+def _install_counting_graph():
+    """把 app.state.graph 换成计数代理，返回代理对象。"""
+    proxy = _CountingGraph(server.app.state.graph)
+    server.app.state.graph = proxy
+    return proxy
+
+
+async def test_active_execution_never_reports_not_an_interrupt(tmp_path, monkeypatch):
+    """线程被占用时 /submit、/approve、/retry 全部 409 thread_busy。
+
+    被拒请求不得再启动一次图执行：计数代理上 /submit 只应有一次调用。
+    """
+    models = _planning_models(gpt_review=[RuntimeError("模型 502")])
+    async with app_client(models, tmp_path, monkeypatch) as c:
+        # 先造一条停在非中断工作节点（gpt_review）的线程
+        await c.post("/submit", json={"thread_id": "race-1", "message": "需求"})
+        assert (await c.get("/state/race-1")).json()["next"] == ["gpt_review"]
+
+        graph = _install_counting_graph()
+        token = await server._hold_thread("race-1")
+        assert token is not None
+        try:
+            submit = await c.post("/submit", json={"thread_id": "race-1", "message": "新需求"})
+            assert submit.status_code == 409
+            assert submit.json()["code"] == "thread_busy"
+            assert submit.json()["code"] != "not_an_interrupt"
+
+            approve = await c.post("/approve", json={"thread_id": "race-1", "action": "approve"})
+            assert approve.status_code == 409
+            assert approve.json()["code"] == "thread_busy"
+
+            retry = await c.post("/retry", json={"thread_id": "race-1"})
+            assert retry.status_code == 409
+            assert retry.json()["code"] == "thread_busy"
+
+            stream = await c.post("/stream-workflow", json={"thread_id": "race-1", "message": "新需求"})
+            assert stream.status_code == 409
+            assert stream.json()["code"] == "thread_busy"
+
+            resume = await c.post(
+                "/resume-workflow",
+                json={"thread_id": "race-1", "resume": {"action": "approve", "approved": True}},
+            )
+            assert resume.status_code == 409
+            assert resume.json()["code"] == "thread_busy"
+        finally:
+            server._release_thread("race-1", token)
+
+        assert graph.invocations == 0, "被拒请求不得启动图执行"
+        assert graph.streams == 0, "被拒请求不得启动流式图执行"
+        # 断点原样还在，状态没有被拒绝请求污染
+        assert (await c.get("/state/race-1")).json()["next"] == ["gpt_review"]
+
+
+async def test_approve_window_start_endpoints_report_awaiting_human(client):
+    """``/approve`` 已启动、checkpoint 尚未改写时，两个 start 端点安全拒绝。
+
+    这模拟的是旧快照仍为 ``('human_approval',)`` 而线程已被占用的短暂窗口：
+    - start 端点回 ``awaiting_human``（仍然拒绝重复启动，可接受）；
+    - resume/control 端点必须回 ``thread_busy``（先判执行权，不看快照）；
+    - 任何被拒请求都不再驱动图。
+    """
+    c, _ = client
+    await c.post("/submit", json={"thread_id": "race-window", "message": "需求"})
+    assert (await c.get("/state/race-window")).json()["next"] == ["human_approval"]
+
+    graph = _install_counting_graph()
+    token = await server._hold_thread("race-window")
+    assert token is not None
+    try:
+        submit = await c.post("/submit", json={"thread_id": "race-window", "message": "新需求"})
+        assert submit.status_code == 409
+        assert submit.json()["code"] == "awaiting_human"
+
+        stream = await c.post("/stream-workflow", json={"thread_id": "race-window", "message": "新需求"})
+        assert stream.status_code == 409
+        assert stream.json()["code"] == "awaiting_human"
+
+        approve = await c.post("/approve", json={"thread_id": "race-window", "action": "approve"})
+        assert approve.status_code == 409
+        assert approve.json()["code"] == "thread_busy"
+
+        resume = await c.post(
+            "/resume-workflow",
+            json={"thread_id": "race-window", "resume": {"action": "approve", "approved": True}},
+        )
+        assert resume.status_code == 409
+        assert resume.json()["code"] == "thread_busy"
+
+        retry = await c.post("/retry", json={"thread_id": "race-window"})
+        assert retry.status_code == 409
+        assert retry.json()["code"] == "thread_busy"
+    finally:
+        server._release_thread("race-window", token)
+
+    assert graph.invocations == 0
+    assert graph.streams == 0
+
+
+async def test_stream_workflow_rechecks_snapshot_after_acquiring_execution(client):
+    """``/stream-workflow`` 在 _guarded_stream 取得执行权后重新验证 snapshot.next。
+
+    直接拿到 StreamingResponse 但不消费（此时尚未取锁），中途让同一条线程停在
+    人工断点上；随后消费流必须只拿到一个 error 帧（awaiting_human），且不得
+    驱动图。
+    """
+    from starlette.requests import Request
+
+    c, _ = client
+    graph = _install_counting_graph()
+    request = Request({"type": "http", "app": server.app, "headers": [], "method": "POST", "path": "/stream-workflow"})
+    req = server.StartRequest(thread_id="sse-race-1", message="需求")
+
+    response = await server.stream_workflow(req, request)
+
+    # 响应已生成但还没取执行权：此时让这条线程停在人类断点上
+    await c.post("/submit", json={"thread_id": "sse-race-1", "message": "抢先"})
+    assert (await c.get("/state/sse-race-1")).json()["next"] == ["human_approval"]
+
+    chunks = [chunk async for chunk in response.body_iterator]
+    text = "".join(chunk if isinstance(chunk, str) else chunk.decode() for chunk in chunks)
+    assert "event: error" in text
+    assert "awaiting_human" in text
+    assert "event: done" not in text
+    assert graph.streams == 0, "复核不通过不得启动流式图执行"
+    assert server.thread_busy("sse-race-1") is False, "复核失败后执行权必须释放"
+
+
+async def test_resume_workflow_rechecks_snapshot_after_acquiring_execution(client):
+    """``/resume-workflow`` 持锁后重新验证断点：断点已被消费则推 error 帧。"""
+    from starlette.requests import Request
+
+    c, _ = client
+    await c.post("/submit", json={"thread_id": "sse-race-2", "message": "需求"})
+    assert (await c.get("/state/sse-race-2")).json()["next"] == ["human_approval"]
+
+    graph = _install_counting_graph()
+    request = Request({"type": "http", "app": server.app, "headers": [], "method": "POST", "path": "/resume-workflow"})
+    req = server.ResumeRequest(thread_id="sse-race-2", resume={"action": "approve", "approved": True})
+
+    response = await server.resume_workflow(req, request)
+
+    # 响应已生成但还没取执行权：中途由另一条请求消费掉这个断点
+    ok = await c.post("/approve", json={"thread_id": "sse-race-2", "action": "approve"})
+    assert ok.status_code == 200, ok.text
+    assert (await c.get("/state/sse-race-2")).json()["next"] == []
+
+    chunks = [chunk async for chunk in response.body_iterator]
+    text = "".join(chunk if isinstance(chunk, str) else chunk.decode() for chunk in chunks)
+    assert "event: error" in text
+    assert "event: done" not in text
+    assert graph.streams == 0, "断点已消费后不得再启动流式图执行"
+    assert server.thread_busy("sse-race-2") is False
