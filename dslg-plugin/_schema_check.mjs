@@ -91,5 +91,72 @@ await check('approve.action 枚举与 backend Literal 一致', async () => {
   }
 })
 
+// 后端 ModelPatchRequest 声明的字段必须与插件 set_model 暴露的字段完全一致：
+// 两边各自演进时漏一个字段，模型就会传不出去或被后端 422 拒绝。
+// 这里直接解析 server.py 的类定义取字段名（`name: Optional[...]` 形式的行开头），
+// 而不是维护第二份手工清单。
+await check('set_model 字段与 backend ModelPatchRequest 一致', async () => {
+  const serverPath = path.join(import.meta.dirname, '..', 'langgraph-collab', 'backend', 'server.py')
+  const source = await readFile(serverPath, 'utf8')
+  const classAt = source.indexOf('class ModelPatchRequest')
+  if (classAt < 0) throw new Error('server.py 里找不到 ModelPatchRequest')
+  const bodyStart = source.indexOf('\n', classAt)
+  // 类体到下一个顶层 class/def 之前（缩进的字段定义都属于这个类）。
+  const rest = source.slice(bodyStart)
+  const nextTop = rest.search(/\n(?:class |def |async def )/)
+  const body = nextTop >= 0 ? rest.slice(0, nextTop) : rest
+  const fields = [...body.matchAll(/^    ([a-z_][a-z0-9_]*)\s*:/gm)].map((m) => m[1])
+  if (fields.length === 0) throw new Error('没有从 ModelPatchRequest 解析出任何字段')
+  const setModel = defs.find((d) => d.name === 'langgraph_collab_set_model')
+  const plugin = Object.keys(setModel?.parameters?.properties ?? {})
+  const onlyBackend = fields.filter((v) => !plugin.includes(v))
+  const onlyPlugin = plugin.filter((v) => !fields.includes(v))
+  if (onlyBackend.length || onlyPlugin.length) {
+    throw new Error(`backend 有而插件缺 [${onlyBackend}]；插件有而 backend 缺 [${onlyPlugin}]`)
+  }
+  const effort = setModel?.parameters?.properties?.reasoning_effort?.enum ?? []
+  if (!effort.includes('')) throw new Error('set_model reasoning_effort 枚举缺少空串（清除语义）')
+})
+
+// langgraph_collab_retry：注册、参数、端点与输出 schema 都要真实可用。
+await check('retry 工具已注册且参数/端点正确', async () => {
+  const retry = defs.find((d) => d.name === 'langgraph_collab_retry')
+  if (!retry) throw new Error('未注册 langgraph_collab_retry')
+  const props = retry.parameters?.properties ?? {}
+  const required = retry.parameters?.required ?? []
+  if (!props.thread_id) throw new Error('retry 缺少 thread_id 参数')
+  if (!required.includes('thread_id')) throw new Error('retry 的 thread_id 必须是必填')
+  if (!props.message) throw new Error('retry 缺少可选 message 参数')
+  if (required.includes('message')) throw new Error('retry 的 message 必须是可选')
+  await assertSupportedJsonSchema(retry.parameters)
+  await assertSupportedJsonSchema(retry.output.schema)
+  // 端点与请求方法：替身 fetch 跑一次 execute，断言 POST /retry 与请求体。
+  const original = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url, method: init.method ?? 'GET', body: init.body })
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({ status: 'pending_approval', thread_id: 'T' })
+      },
+    }
+  }
+  try {
+    await retry.execute({ thread_id: 'T' }, {})
+  } finally {
+    globalThis.fetch = original
+  }
+  if (calls.length !== 1) throw new Error(`retry 应只发 1 次请求，实际 ${calls.length}`)
+  if (calls[0].method !== 'POST' || !calls[0].url.endsWith('/retry')) {
+    throw new Error(`retry 端点应为 POST /retry，实际 ${calls[0].method} ${calls[0].url}`)
+  }
+  const sent = JSON.parse(calls[0].body ?? '{}')
+  if (sent.thread_id !== 'T' || 'message' in sent) {
+    throw new Error(`retry 请求体应按传入字段发送，实际 ${calls[0].body}`)
+  }
+})
+
 console.log(failures === 0 ? '\n全部通过' : `\n${failures} 项失败`)
 process.exit(failures === 0 ? 0 : 1)

@@ -118,7 +118,7 @@ service\run-backend.cmd
 
 ## 二、日常使用完整流程
 
-会话里用自然语言即可驱动这六个工具，下面每个步骤都给了**可直接复制的对话话术**。
+会话里用自然语言即可驱动这七个工具，下面每个步骤都给了**可直接复制的对话话术**。
 
 ### 第 1 步：查看或切换模型配置
 
@@ -142,6 +142,8 @@ service\run-backend.cmd
 > 把 deepseek 角色的 max_tokens 调到 32768。
 
 > 把 gemini 角色的 `reasoning_effort` 调成 low（正文为空时先压缩思考量）。
+
+> 把 gemini 角色的 `reasoning_effort` 清空（传空串即删掉该键，回落 provider 默认值）。
 
 > ⚠️ **推理模型建议保持 `max_tokens ≥ 32768`**（思考段落与正文共用额度，实测有思考吃掉 1.4 万 token
 > 导致正文为空的情况）；后端会在 `max_tokens < 4096` 时返回风险警告。切推理模型前务必留足额度。
@@ -209,11 +211,29 @@ service\run-backend.cmd
 | 情况 | 用什么 |
 | --- | --- |
 | 后端正常响应，只是想结束这条线程 | `langgraph_collab_approve` 的 `action=stop` |
-| 上游模型超时 / 网关 502，或审批请求本身 `fetch failed`，`stop` 也可能一起卡住 | **`langgraph_collab_stop`** |
+| 上游模型超时 / 网关 502，或审批请求本身 `fetch failed` | **`langgraph_collab_stop`**（只读、不恢复图） |
 
-`langgraph_collab_stop` 是纯控制面工具：它只把 `force_stop` 推进线程并释放挂起的断点，
-**不恢复图执行**，所以不会触发任何模型调用，也不受模型超时影响。重复调用是幂等的，
-摘要会回 `already_stopped`、释放掉的节点（`released_from`）和 `model_calls: 0`。
+`langgraph_collab_stop` 的行为分两种情形：
+
+- **停在挂起断点**：它把 `force_stop` 推进线程并释放断点，**不恢复图执行**，不触发任何模型
+  调用，也不受模型超时影响。重复调用是幂等的，摘要会回 `already_stopped`、释放掉的节点
+  （`released_from`）和 `model_calls: 0`。
+- **请求仍在执行**：节点正在跑时，它只能登记**进程内**停止请求并立即返回
+  `stop_status: "requested"`、`in_flight: true`，等当前节点结束才把 `force_stop` 落盘；
+  落盘成功后 `stop_status` 变为 `stopped`，失败则如实报 `persistence_failed`（带错误摘要）。
+
+> ⚠️ **线程锁与在途停止请求都在进程内存里**：后端必须单 worker 运行（`--workers 1`），
+> 重启会丢掉尚未落盘的停止请求；节点执行期间发出的停止不会打断该节点，只在节点边界生效。
+
+### 上一轮调用中途结束、停在非中断节点：`langgraph_collab_retry`
+
+如果线程停在一个非中断工作节点（如 `gpt_review`、`deepseek_execute`、`deepseek_fix`），
+比如调用中途被中断，用 `langgraph_collab_retry` 从该节点重跑：
+
+> 用 `langgraph_collab_retry` 恢复 `task-003`，接着跑完。
+
+参数：`thread_id`，可选 `message`。断在人工/预算断点上的线程不能用它——那要用 `approve`
+做决策；已结束的线程返回 409。线程正有请求在跑时同样返回 409（`code: thread_busy`）。
 
 ### 不确定线程停在哪一步时：`langgraph_collab_state`
 
@@ -221,7 +241,8 @@ service\run-backend.cmd
 
 返回 `next`（待执行节点，空即流程已结束）、`running`（是否还有请求在驱动这张图）、
 `pending_approval`（是否停在人工断点）、`approval_stage`（`awaiting_human` / `approved` /
-`revision_requested` / `unknown`）与 `values`（计划、审核意见、次数等原始状态）。
+`revision_requested` / `unknown`）、`stop_status`（`idle` / `requested` / `stopped` /
+`persistence_failed`，后两者可带 `stop_error`）与 `values`（计划、审核意见、次数等原始状态）。
 
 典型用法：`approve` 超时、连接中断或返回 409 时，先读它确认线程到底还在跑还是已经停在断点，
 再决定重试、终止还是放着不管——**不要在没核实前重复提交**。

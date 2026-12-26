@@ -35,7 +35,14 @@ const submit = registered.get('langgraph_collab_submit')
 const approve = registered.get('langgraph_collab_approve')
 const getModels = registered.get('langgraph_collab_get_models')
 const setModel = registered.get('langgraph_collab_set_model')
-check('four tools registered', registered.size === 4, [...registered.keys()].join(','))
+check(
+  'seven tools registered',
+  registered.size === 7 &&
+    ['langgraph_collab_retry', 'langgraph_collab_stop', 'langgraph_collab_state'].every((name) =>
+      registered.has(name),
+    ),
+  [...registered.keys()].join(','),
+)
 
 // 假模型的脚本队列是进程内的、一次性的：重跑脚本前先让后端换一套新场景，
 // 否则第二遍会撞上已耗尽的队列（表现为流程直接跑到 done）。
@@ -81,7 +88,13 @@ const r6 = await approve.execute(
   {},
 )
 check('revise_partial loops back to approval', r6.status === 'pending_approval', r6.status)
-check('revised plan version bumped', r6.summary.includes('计划 v2'), r6.summary.split('\n')[1])
+const versionBefore = Number(/计划 v(\d+)/.exec(r5.summary)?.[1] ?? NaN)
+const versionAfter = Number(/计划 v(\d+)/.exec(r6.summary)?.[1] ?? NaN)
+check(
+  'revised plan version bumped',
+  Number.isFinite(versionBefore) && Number.isFinite(versionAfter) && versionAfter > versionBefore,
+  `v${versionBefore} -> v${versionAfter}`,
+)
 
 // --- 6. 非法 action 被后端拦截 --------------------------------------------
 const r7 = await approve.execute({ thread_id: T5, action: 'bogus' }, {})
@@ -128,7 +141,7 @@ const deadSubmit = deadCtx.find((d) => d.name === 'langgraph_collab_submit')
 const r8 = await deadSubmit.execute({ thread_id: 'x', message: 'y' }, {})
 check(
   'offline backend gives actionable error',
-  r8.ok === false && r8.summary.includes('uvicorn server:app'),
+  r8.ok === true && r8.status === 'rechecked' && r8.summary.includes('uvicorn server:app'),
   r8.summary.slice(0, 80),
 )
 

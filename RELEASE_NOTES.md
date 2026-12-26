@@ -11,6 +11,62 @@
 
 （暂无。）
 
+## [1.3.0] - 2026-12-25
+
+本轮做的是「可中断、可恢复、可核实」：把执行权与停止权收进后端控制面，让在途请求能被
+停止、让断点能被 `retry` 绕过，并让插件如实上报线程真实状态，不把「还没结果」「落盘失败」
+说成「已完成」。
+
+### 新增
+
+**P1 · 执行权互斥与在途停止（`langgraph-collab/backend/server.py`）**
+
+- `/submit`、`/approve`、`/retry`、`/stream-workflow`、`/resume-workflow` 统一经 per-thread
+  执行锁进入，并在锁内复核线程状态；线程正有请求在跑时返回 409 `code: thread_busy`，
+  `/stop` 刻意不进锁。
+- 在途停止：请求运行期间发出的停止登记为进程内请求（`stop_status: requested`，立即返回
+  `in_flight: true`、`model_calls: 0`），由持有执行锁的请求在当前节点结束后落盘
+  `force_stop`；落盘成功为 `stopped`，失败如实记录并报 `persistence_failed`（错误摘要经
+  `/state` 返回）。
+- `/state/{thread_id}` 增加 `stop_status`（`idle` / `requested` / `stopped` /
+  `persistence_failed`），并在 `persistence_failed` 时带 `stop_error`。
+- **运行约束**：线程锁与在途停止请求都在进程内存里，后端须以单 worker 运行
+  （`--workers 1`，默认）；重启会丢掉尚未落盘的停止请求。
+
+**P2 · 插件工具与如实上报（`dslg-plugin/index.js`）**
+
+- 新增 `langgraph_collab_retry` 工具：从非中断节点恢复重跑（上一轮调用中途结束的线程），
+  与 `/approve` 互相拒绝对方的断点场景。
+- `stop` 摘要区分在途/落盘失败：`requested`、`persistence_failed` 不再被描述成已停止。
+- 修复 `reasoning_effort` 传空串时未清掉该键的问题：`""` 现在删除该行并回落 provider 默认值。
+- 审批与重规划响应回显门禁变更（`gate_miss` / `unmatched_gates` / 仍生效清单），
+  有界轮询按阶段停止（`awaiting_human` / `new_plan` / `left_gemini_plan` / `exhausted` /
+  `state_read_failed`），传输失败时如实说明「未做任何重试提交」。
+
+**P3 · 图内不变量与配置写入（`graph.py` / `config_store.py`）**
+
+- `make_gpt_refine_node` 移除已不可达的结构预检二次阻断块：阻断路径在模型调用之前就早退，
+  走到常规路径即代表本轮预检通过，`preflight_code` / `preflight_stall` 写成不变量空值。
+- `retry_exhausted_interrupt_node` 的 `retry_more` 累加轮次时清掉上一轮遗留的预检计数/快照
+  （`_has_stale_preflight` 只在确有旧记录时写重置字段），避免新一轮撞上旧错误码被误判空转。
+- `config_store.patch_role_config_text` 允许 `models:  # 注释` 这种行尾注释，不再把带注释的
+  `config.yaml` 判成找不到 models 段。
+
+**P4 · 文档与发布**
+
+- README（中英）、插件 README/USAGE 同步为七个工具与新的 stop/state/retry 语义，
+  并写明单 worker 与在途停止的限制；插件版本升至 `1.3.0`。
+
+### 测试
+
+- 后端 `pytest` **731 例**（26 个文件），新增 `test_stop_inflight.py`（6 例）与
+  `test_thread_execution_lock.py`（18 例），并补充 `test_models_endpoint.py`（33 例）与
+  `test_recovery_paths.py`（33 例）。
+- 插件单测：`_test_model_tools.mjs` 58 项、`_test_pending_labels.mjs` 18 项、
+  `_test_bounded_poll.mjs` 23 项、`_test_stopped_status.mjs` 10 项、
+  `_test_recovery_and_truth.mjs` 30 项、`_test_gate_echo.mjs` 7 项；两条 E2E
+  （`_e2e.mjs` 33 项、`_e2e_escalation.mjs` 20 项）全绿。
+
 ## [1.2.0] - 2026-12-16
 
 本轮做的是「闭环收口」：把状态机里的预算/计数口径收成一处、让结构预检阻断不再白烧一次

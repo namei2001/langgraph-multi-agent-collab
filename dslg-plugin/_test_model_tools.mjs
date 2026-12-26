@@ -88,10 +88,16 @@ const SNAPSHOT = {
 // ---------------------------------------------------------------- 注册
 {
   const tools = collect()
-  // 新增 `langgraph_collab_stop` 与 `langgraph_collab_state` 后注册数是 6；
+  // 新增 `langgraph_collab_stop` / `langgraph_collab_state` / `langgraph_collab_retry`
+  // 后注册数是 7；
   // 这里断言确切名字而不只数个数，
   // 免得下次增删工具时仅改一个数字就过。
-  check('registers six tools', tools.size === 6, [...tools.keys()].join(','))
+  check('registers seven tools', tools.size === 7, [...tools.keys()].join(','))
+  check(
+    'retry tool registered',
+    tools.has('langgraph_collab_retry'),
+    [...tools.keys()].join(','),
+  )
   check(
     'stop tool registered',
     tools.has('langgraph_collab_stop'),
@@ -177,6 +183,17 @@ const setModel = tools.get('langgraph_collab_set_model')
   )
   check('set_model forwards disable_thinking (false is a value, not a skip)', sent.disable_thinking === true, JSON.stringify(sent))
   check('set_model forwards request_timeout', sent.request_timeout === 300, JSON.stringify(sent))
+  const cleared = await callWith(
+    setModel,
+    { role: 'gemini', reasoning_effort: '' },
+    () => ({ status: 200, body: { status: 'updated', role: 'gemini', models: SNAPSHOT, changed_fields: ['reasoning_effort'], hot_reloaded: true } }),
+  )
+  const clearedSent = JSON.parse(cleared.calls[0]?.body ?? '{}')
+  check(
+    'set_model forwards reasoning_effort="" (backend removes the key)',
+    clearedSent.reasoning_effort === '' && cleared.result.ok === true,
+    JSON.stringify(clearedSent),
+  )
   check('set_model ok with new fields', result.ok === true && result.status === 'updated', result.status)
   // 只给三个新字段之一也算"有要改的字段"，不能落进 role-only 的拒绝分支。
   const only = await callWith(setModel, { role: 'gpt', disable_thinking: false }, () => ({ status: 200, body: { status: 'updated', role: 'gpt', models: SNAPSHOT, changed_fields: ['disable_thinking'] } }))

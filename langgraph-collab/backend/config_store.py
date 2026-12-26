@@ -167,7 +167,12 @@ def patch_role_config_text(text: str, role: str, changes: dict) -> str:
 
     models_idx = None
     for i, line in enumerate(lines):
-        if _indent_of(line) == 0 and line.strip() == "models:":
+        if _indent_of(line) != 0:
+            continue
+        # 允许 ``models:  # 注释`` 这种行尾注释；严格等值会把整份带注释的
+        # 配置判成"找不到 models 段"。
+        body, _comment = _split_inline_comment(line)
+        if body.strip() == "models:":
             models_idx = i
             break
     if models_idx is None:

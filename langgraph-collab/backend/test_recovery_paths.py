@@ -269,6 +269,80 @@ def test_retry_exhausted_retry_more_still_extends_fix_budget():
     assert out == {"extra_retries": 3}
 
 
+def test_retry_more_clears_stale_preflight_tracking():
+    """追加修复轮次时，上一版撞过的结构预检计数与快照要一起清掉。
+
+    不清的话，下一轮再命中同一个结构错误码，停滞计数会接着旧链条往上加，
+    把新一轮的第一次命中直接判成空转。
+    """
+    with mock_interrupt(iter([{"action": "retry_more", "extra_retries": 2}])):
+        out = retry_exhausted_interrupt_node(
+            {
+                "plan": _plan(),
+                "iterations": 3,
+                "extra_retries": 1,
+                "preflight_code": "flat_package",
+                "preflight_stall": 2,
+                "preflight_fail_streak": 3,
+                "last_preflight_codes": ["flat_package"],
+                "last_artifact_files": ["pkg/__init__.py"],
+            }
+        )
+    assert out["extra_retries"] == 3
+    assert out["preflight_code"] == ""
+    assert out["preflight_stall"] == 0
+    assert out["preflight_fail_streak"] == 0
+    assert out["last_preflight_codes"] == []
+    assert out["last_artifact_files"] == []
+
+
+def test_retry_more_clean_state_does_not_write_extra_keys():
+    """没有旧预检记录的干净路径，输出形状必须保持不变。"""
+    with mock_interrupt(iter([{"action": "retry_more", "extra_retries": 1}])):
+        out = retry_exhausted_interrupt_node({"plan": _plan(), "extra_retries": 0})
+    assert out == {"extra_retries": 1}
+
+
+def test_retry_more_reset_gives_same_preflight_code_a_fresh_round():
+    """重置后的第一次同码命中只算一轮停滞，不该立刻升级人工。"""
+    from preflight import CODE_FLAT_PACKAGE
+
+    with mock_interrupt(iter([{"action": "retry_more", "extra_retries": 1}])):
+        reset = retry_exhausted_interrupt_node(
+            {
+                "plan": _plan(),
+                "iterations": 3,
+                "extra_retries": 0,
+                "preflight_code": CODE_FLAT_PACKAGE,
+                "preflight_stall": 1,
+            }
+        )
+    models = FakeModels(gpt={})  # 空队列：真被调用就会抛 AssertionError
+    node = make_gpt_refine_node(models.gpt, preflight_stall_limit=2)
+    state = {
+        "plan": _plan(),
+        "messages": [{"role": "user", "content": "实现配额账本"}],
+        "iterations": 1,
+        "execution": ExecutionReport(artifact="A", logs="LOG", errors="pytest 失败"),
+        "sandbox_meta": {
+            "ok": False,
+            "skipped": True,
+            "files": [],
+            "collected_files": [],
+            "preflight_code": CODE_FLAT_PACKAGE,
+            "preflight_summary": "结构预检未通过",
+        },
+        "preflight_code": reset["preflight_code"],
+        "preflight_stall": reset["preflight_stall"],
+    }
+
+    out = node(state)
+
+    assert out["preflight_stall"] == 1
+    assert out["revised_plan"].route_to == "DEEPSEEK"
+    assert out["preflight_code"] == CODE_FLAT_PACKAGE
+
+
 def test_retry_more_raises_total_round_cap_but_never_lowers_it():
     """retry_more 追加全局总轮次额度：不够时抬高，够用时一个字段都不多写。
 

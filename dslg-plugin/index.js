@@ -2,11 +2,13 @@
  * Host half of the LangGraph collaboration bundle.
  *
  * Exposes the Python FastAPI service (Gemini plan → GPT review → human approval →
- * DeepSeek execute → GPT refine → DeepSeek fix) as six Agent tools:
+ * DeepSeek execute → GPT refine → DeepSeek fix) as seven Agent tools:
  *
  * - `langgraph_collab_submit` starts a run and returns either the finished
  *   artifact or the approval payload that the run stopped on.
  * - `langgraph_collab_approve` resumes that run with a staged decision.
+ * - `langgraph_collab_retry` resumes a thread left mid-call on a non-interrupt
+ *   work node (no human decision pending).
  * - `langgraph_collab_stop` terminates a run without touching any model.
  * - `langgraph_collab_state` reports where a thread currently stands.
  * - `langgraph_collab_get_models` reports which model each role currently uses.
@@ -20,6 +22,7 @@
 const ENDPOINTS = {
   submit: '/submit',
   approve: '/approve',
+  retry: '/retry',
   stop: '/stop',
   state: '/state',
   models: '/config/models',
@@ -320,14 +323,40 @@ async function requestJson(method, url, body, signal, fallbackStatus = 'done') {
   return { ok: true, status: typeof data.status === 'string' ? data.status : fallbackStatus, data }
 }
 
-/** Compose a readable summary of one stop result. */
+/**
+ * Compose a readable summary of one stop result.
+ *
+ * The three states a caller must not confuse: `requested` (the stop was
+ * registered in-process, the current step is still running and the stop is not
+ * yet persisted), `stopped` (the backend confirmed and persisted it), and
+ * `persistence_failed` (the persistence failed — never report success).
+ */
 function describeStop(body) {
   const lines = []
+  const stopStatus = typeof body?.stop_status === 'string' ? body.stop_status : ''
+  if (body?.in_flight === true || stopStatus === 'requested') {
+    lines.push(`已登记终止请求（线程 ${body?.thread_id ?? '?'}），当前步骤仍在执行，尚未确认停止。`)
+    lines.push('此时 force_stop=true 只表示请求已受理，不是已持久化的终止状态。')
+    lines.push('本轮会在下一个节点边界收尾并补写停止状态；可用 langgraph_collab_state 查看 stop_status 是否变为 stopped。')
+    lines.push('本次终止没有触发任何上游模型调用。')
+    return lines.join('\n')
+  }
+  if (stopStatus === 'persistence_failed') {
+    lines.push(`线程 ${body?.thread_id ?? '?'} 的停止状态补写失败（persistence_failed），不能视为已停止。`)
+    lines.push('请用 langgraph_collab_state 查看 stop_error 详情后处理。')
+    const error = body?.stop_error && typeof body.stop_error === 'object' ? body.stop_error : {}
+    const detail = [error.type, error.summary]
+      .filter((part) => typeof part === 'string' && part)
+      .join(': ')
+    if (detail) lines.push(`补写错误摘要：${detail}`)
+    return lines.join('\n')
+  }
   if (body?.already_stopped) {
-    lines.push(`线程 ${body.thread_id} 此前已终止，本次为幂等重入。`)
+    lines.push(`线程 ${body?.thread_id} 此前已终止，本次为幂等重入。`)
   } else {
     lines.push(`已终止线程 ${body?.thread_id ?? '?'}。`)
   }
+  if (stopStatus === 'stopped') lines.push('后端已确认停止并持久化。')
   const released = Array.isArray(body?.released_from) ? body.released_from : []
   if (released.length) lines.push(`释放的断点：${released.join('、')}`)
   const next = Array.isArray(body?.next) ? body.next : []
@@ -341,6 +370,25 @@ function describeStop(body) {
 }
 
 /**
+ * Single-word classification of a `/state` snapshot.
+ *
+ * `next` empty + `approval_stage: "unknown"` is a thread that has no record or
+ * was never initialized — not a finished workflow. A thread only counts as
+ * completed when it has real state and no pending nodes.
+ */
+function classifyState(body) {
+  const next = Array.isArray(body?.next) ? body.next : []
+  const stage = typeof body?.approval_stage === 'string' ? body.approval_stage : 'unknown'
+  const running = body?.running === true
+  if (next.length === 0 && stage === 'unknown') return 'unknown'
+  if (running) return 'running'
+  if (stage === 'awaiting_human' || body?.pending_approval === true) return 'awaiting_human'
+  if (next.length === 0) return stage === 'stopped' ? 'stopped' : 'completed'
+  if (stage === 'stopped') return 'stopped'
+  return 'idle'
+}
+
+/**
  * Compose a readable summary of one `/state` snapshot.
  *
  * The three fields a caller usually needs to tell apart are spelled out in words
@@ -350,12 +398,24 @@ function describeStop(body) {
  */
 function describeState(body) {
   const stage = typeof body?.approval_stage === 'string' ? body.approval_stage : 'unknown'
-  const lines = [`线程 ${body?.thread_id ?? '?'} 当前阶段：${stage}。`]
   const next = Array.isArray(body?.next) ? body.next : []
+  const state = classifyState(body)
+  const lines = [`线程 ${body?.thread_id ?? '?'} 当前阶段：${stage}。`]
+  const stateLabels = {
+    unknown: '无记录或尚未初始化',
+    running: '运行中（有请求正在驱动图）',
+    awaiting_human: '等待人工决策（用 langgraph_collab_approve 提交决策）',
+    completed: '已完成（流程已到达终态）',
+    stopped: '已终止（force_stop 已生效）',
+    idle: '空闲（停在非人工节点，没有请求在驱动图）',
+  }
+  lines.push(`线程状态：${stateLabels[state] ?? state}`)
   lines.push(
     next.length
       ? `待执行节点：${next.join('、')}（${STAGE_LABELS[next[0]] ?? next[0]} 起）`
-      : '待执行节点：无（流程已结束，要开新任务请用 langgraph_collab_submit）',
+      : state === 'unknown'
+        ? '待执行节点：无 — 无记录或尚未初始化（可用 langgraph_collab_submit 发起新任务）'
+        : '待执行节点：无（流程已结束，要开新任务请用 langgraph_collab_submit）',
   )
   lines.push(
     body?.running === true
@@ -367,6 +427,19 @@ function describeState(body) {
       ? '等待人工决策：是（用 langgraph_collab_approve 提交决策）'
       : '等待人工决策：否',
   )
+  const stopStatus = typeof body?.stop_status === 'string' ? body.stop_status : ''
+  if (stopStatus === 'requested') {
+    lines.push('停止请求：已登记，当前步骤仍在执行，尚未确认停止。')
+  } else if (stopStatus === 'stopped') {
+    lines.push('停止请求：后端已确认停止并持久化。')
+  } else if (stopStatus === 'persistence_failed') {
+    lines.push('停止请求：停止状态补写失败（persistence_failed），不能视为已停止。')
+    const error = body?.stop_error && typeof body.stop_error === 'object' ? body.stop_error : {}
+    const detail = [error.type, error.summary]
+      .filter((part) => typeof part === 'string' && part)
+      .join(': ')
+    if (detail) lines.push(`补写错误摘要：${detail}`)
+  }
 
   const values = body?.values && typeof body.values === 'object' ? body.values : {}
   const plan = values.plan
@@ -412,6 +485,7 @@ function readSnapshot(data) {
   return {
     next: Array.isArray(data?.next) ? data.next : [],
     approvalStage: typeof data?.approval_stage === 'string' ? data.approval_stage : 'unknown',
+    stopStatus: typeof data?.stop_status === 'string' ? data.stop_status : '',
     // `running` comes straight from the backend's ``thread_busy`` view: while it is
     // true some request is still driving the graph, so `next` is a moving target and
     // must not be read as "the run has left the planning stage".
@@ -449,20 +523,39 @@ function stillInPlanning(snapshot) {
 }
 
 /**
- * Bounded re-read of `/state` after a `revise_partial` / `replan_full` decision.
+ * Bounded re-read of `/state` after an ambiguous request.
  *
- * Why bounded: the `/approve` request already waits on the graph, so a re-read
- * exists only to learn what the backend really did when that request came back
- * ambiguous — a client-side `fetch failed` while the server kept running (the
- * endpoint shields the graph run from the dropped connection), a gateway 502,
- * or a transport timeout. Unbounded polling would turn one slow re-plan into a
- * long block, which is precisely what these limits exist to prevent.
+ * Why bounded: the request that triggered this read already waits on the graph,
+ * so a re-read exists only to learn what the backend really did when the
+ * request came back ambiguous — a client-side `fetch failed` while the server
+ * kept running, or a slow request. Unbounded polling would turn one slow call
+ * into a long block, which is precisely what these limits exist to prevent.
  *
  * Hard cap: `maxAttempts` GETs, never more. The first read is immediate; later
  * ones wait `intervalMs`. Every exit is recorded with its reason so the caller
  * can report "查了 N 次，因为 X 停" instead of guessing.
+ *
+ * Phases:
+ * - `replan` (revise_partial / replan_full / replan): the run re-enters the
+ *   planning chain; exits on awaiting_human / new plan version / leaving the
+ *   planning nodes.
+ * - `execute` (approve / retry_more / execute / retry after a transport
+ *   failure): exits on awaiting_human / terminal (`next` empty and not
+ *   running), keeps reading while the backend reports `running`, and never
+ *   labels execution as a planning stall.
+ * - `submit` (submit after a transport failure): same terminal/running view as
+ *   `execute`, plus an `unknown` exit for a thread that has no state yet.
+ *
+ * The legacy 4th-argument `baseline` string signature is kept working through
+ * an explicit adapter: a string/null baseline means `phase: 'replan'`.
  */
-async function pollStateBounded(url, threadId, signal, baseline) {
+async function pollStateBounded(url, threadId, signal, options) {
+  const opts =
+    options && typeof options === 'object'
+      ? { phase: options.phase ?? 'replan', baseline: options.baseline ?? null }
+      : { phase: 'replan', baseline: options ?? null }
+  const phase = opts.phase
+  const baseline = opts.baseline
   const reads = []
   let snapshot = null
   let stopReason = 'exhausted'
@@ -485,20 +578,41 @@ async function pollStateBounded(url, threadId, signal, baseline) {
       stopReason = 'awaiting_human'
       break
     }
-    if (baseline && snapshot.planSignature !== baseline) {
-      stopReason = 'new_plan'
+    if (phase === 'replan') {
+      if (baseline && snapshot.planSignature !== baseline) {
+        stopReason = 'new_plan'
+        break
+      }
+      if (stillInPlanning(snapshot)) {
+        // 阶段判定只看"是否还在规划链上"：后端 running=true 说明这一轮还在跑图，
+        // next 只是此刻的接缝；而重新规划会让图从 gemini_plan 走到 gpt_review /
+        // human_approval，停在那些节点同样属于规划阶段。两种情况都继续读，
+        // 不能读成"已经离开规划阶段"——那正是 approve 超时后最容易被误报的一句。
+        continue
+      }
+      // 既没停在人工断点、也不在规划链上、还没有请求在驱动它：说明它已经离开
+      // 规划阶段（走到执行、收尾或自动收敛），再读也读不出新结论。
+      stopReason = 'left_gemini_plan'
       break
     }
-    if (stillInPlanning(snapshot)) {
-      // 阶段判定只看"是否还在规划链上"：后端 running=true 说明这一轮还在跑图，
-      // next 只是此刻的接缝；而重新规划会让图从 gemini_plan 走到 gpt_review /
-      // human_approval，停在那些节点同样属于规划阶段。两种情况都继续读，
-      // 不能读成"已经离开规划阶段"——那正是 approve 超时后最容易被误报的一句。
+    // execute / submit：执行阶段没有"规划是否还在跑"的概念，只关心它停在哪、
+    // 是否还在驱动、以及是否到达终态。
+    if (snapshot.stopStatus === 'stopped' || snapshot.approvalStage === 'stopped') {
+      stopReason = 'stopped'
+      break
+    }
+    if (!snapshot.running && snapshot.next.length === 0) {
+      // execute 阶段按契约只认"不再运行且无待执行节点"即终态；submit 阶段还要
+      // 区分"线程从未初始化"（unknown）和"已完成"。
+      stopReason = phase === 'submit' && snapshot.approvalStage === 'unknown' ? 'unknown' : 'completed'
+      break
+    }
+    if (snapshot.running) {
       continue
     }
-    // 既没停在人工断点、也不在规划链上、还没有请求在驱动它：说明它已经离开
-    // 规划阶段（走到执行、收尾或自动收敛），再读也读不出新结论。
-    stopReason = 'left_gemini_plan'
+    // 没在跑、也有待执行节点、又不是人工断点：线程停在某个工作节点上，
+    // 再读下去状态不会自己变化。
+    stopReason = 'idle'
     break
   }
 
@@ -506,29 +620,41 @@ async function pollStateBounded(url, threadId, signal, baseline) {
 }
 
 /** Render the bounded re-read outcome, including the exact read count. */
-function describeRecheck(poll, approveFailure) {
+function describeRecheck(poll, approveFailure, phase = 'replan') {
   const lines = []
   const cap = BOUNDED_POLL.maxAttempts
   if (approveFailure) {
-    lines.push(`审批请求未拿到确定结果：${approveFailure}`)
+    const label = phase === 'submit' ? '提交请求' : '审批请求'
+    lines.push(`${label}未拿到确定结果：${approveFailure}`)
     lines.push(`随后只读核查 /state ${poll.attempts} 次（上限 ${cap} 次），未做任何重试提交。`)
   } else {
     lines.push(`只读核查 /state ${poll.attempts} 次（上限 ${cap} 次）。`)
   }
 
-  const reasons = {
-    awaiting_human: '已到达人工审批断点',
-    new_plan: '已产出新的计划版本',
-    left_gemini_plan: '已离开 gemini_plan 阶段',
-    // 查满时的措辞跟着快照走：`next` 仍在 planning 链表头时照旧说 gemini_plan，
-    // 停在规划链的其它节点（或仍在 running）时说"规划阶段"，不把人在 gpt_review
-    // 的情况说成还在 gemini_plan。
-    exhausted:
-      poll.snapshot?.next?.includes('gemini_plan') ?? false
-        ? `已查满 ${cap} 次仍停在 gemini_plan`
-        : `已查满 ${cap} 次仍停留在规划阶段`,
-    state_read_failed: '读取状态失败，无法核实',
-  }
+  const reasons =
+    phase === 'replan'
+      ? {
+          awaiting_human: '已到达人工审批断点',
+          new_plan: '已产出新的计划版本',
+          left_gemini_plan: '已离开 gemini_plan 阶段',
+          // 查满时的措辞跟着快照走：`next` 仍在 planning 链表头时照旧说 gemini_plan，
+          // 停在规划链的其它节点（或仍在 running）时说"规划阶段"，不把人在 gpt_review
+          // 的情况说成还在 gemini_plan。
+          exhausted:
+            poll.snapshot?.next?.includes('gemini_plan') ?? false
+              ? `已查满 ${cap} 次仍停在 gemini_plan`
+              : `已查满 ${cap} 次仍停留在规划阶段`,
+          state_read_failed: '读取状态失败，无法核实',
+        }
+      : {
+          awaiting_human: '已到达人工审批断点',
+          completed: '流程已到达终态',
+          stopped: '线程已被终止',
+          idle: '线程未在运行，停在非人工工作节点（没有请求在驱动它）',
+          unknown: '无记录或尚未初始化（可用 langgraph_collab_submit 发起新任务）',
+          exhausted: `已查满 ${cap} 次，后端仍在后台执行工作节点（可用 langgraph_collab_state 查看进展）`,
+          state_read_failed: '读取状态失败，无法核实',
+        }
   lines.push(`停止原因：${reasons[poll.stopReason] ?? poll.stopReason}`)
 
   const snapshot = poll.snapshot
@@ -539,7 +665,7 @@ function describeRecheck(poll, approveFailure) {
     if (snapshot.planVersion !== null) lines.push(`当前计划版本：v${snapshot.planVersion}`)
     if (snapshot.reviewSummary) lines.push(`最新评审结论：${snapshot.reviewSummary}`)
   } else {
-    lines.push('未读到可用状态快照，请直接用 /state 复查该线程。')
+    lines.push('未读到可用状态快照，请用 langgraph_collab_state 复查该线程。')
   }
   const trail = poll.reads
     .map((read) =>
@@ -629,6 +755,23 @@ export function apply(ctx, config) {
         { thread_id: args.thread_id, message: args.message },
         exec?.signal,
       )
+      // 传输层失败（fetch failed / 连接中途断开）不能证明提交没生效：后端可能
+      // 仍在跑这把线程。只读核查一次状态，绝不自动重复 /submit。
+      const transportFailure = !result.ok && Object.keys(result.data ?? {}).length === 0
+      if (transportFailure) {
+        const poll = await pollStateBounded(
+          endpointUrl(config, ENDPOINTS.state),
+          args.thread_id,
+          exec?.signal,
+          { phase: 'submit' },
+        )
+        return {
+          ok: true,
+          status: 'rechecked',
+          data: { thread_id: args.thread_id, submitted: false, poll },
+          summary: describeRecheck(poll, result.summary, 'submit'),
+        }
+      }
       if (!result.ok) return result
       return { ...result, summary: summarizeSuccess(result.status, result.data) }
     },
@@ -722,18 +865,21 @@ export function apply(ctx, config) {
 
       // 传输层失败（fetch failed / 连接被掐断）时后端可能仍在跑图，此时的
       // "报错"并不能证明决策没生效，唯一可靠的判断来自只读 /state。
+      // 带 response body 的 HTTP 错误（如 500）是确定结果，不轮询。
       const transportFailure = !result.ok && Object.keys(result.data ?? {}).length === 0
 
+      if (!result.ok && !transportFailure) return result
+
       if (!replans && !transportFailure) {
-        if (!result.ok) return result
         return { ...result, summary: summarizeSuccess(result.status, result.data) }
       }
 
+      const phase = replans ? 'replan' : 'execute'
       const poll = await pollStateBounded(
         stateUrl,
         args.thread_id,
         exec?.signal,
-        baseline?.planSignature ?? null,
+        { phase, baseline: replans ? (baseline?.planSignature ?? null) : null },
       )
 
       if (transportFailure) {
@@ -741,7 +887,7 @@ export function apply(ctx, config) {
           ok: true,
           status: 'rechecked',
           data: { thread_id: args.thread_id, approved: false, poll },
-          summary: describeRecheck(poll, result.summary),
+          summary: describeRecheck(poll, result.summary, phase),
         }
       }
 
@@ -751,15 +897,56 @@ export function apply(ctx, config) {
       return {
         ...result,
         status: poll.stopReason === 'exhausted' ? 'pending_approval' : result.status,
-        summary: `${head}\n\n${describeRecheck(poll)}`,
+        summary: `${head}\n\n${describeRecheck(poll, null, phase)}`,
       }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'langgraph_collab_retry',
+    description:
+      'Resume a thread whose previous run was interrupted on a NON-INTERRUPT work node (for example gpt_review or deepseek_execute) — use it when langgraph_collab_state shows next on such a node with no pending approval, or when /approve returned 409 not_an_interrupt. Never use it when the thread is waiting at a human breakpoint (awaiting_human): those decisions belong to langgraph_collab_approve. The backend re-runs the pending graph node from the checkpoint (no new task input is merged). Only a genuine transport failure triggers a bounded read-only state check; a definitive backend error keeps its status code and detail.',
+    parameters: {
+      type: 'object',
+      properties: {
+        thread_id: { type: 'string', description: 'The thread_id of the run to resume.' },
+        message: {
+          type: 'string',
+          description: 'Optional diagnostic note. Recorded for audit only; it does not steer execution.',
+        },
+      },
+      required: ['thread_id'],
+      additionalProperties: false,
+    },
+    output: { schema: RESULT_SCHEMA, render: renderResult },
+    async execute(args, exec) {
+      const body = { thread_id: args.thread_id }
+      if (typeof args.message === 'string') body.message = args.message
+      const result = await postJson(endpointUrl(config, ENDPOINTS.retry), body, exec?.signal)
+      const transportFailure = !result.ok && Object.keys(result.data ?? {}).length === 0
+      if (transportFailure) {
+        const poll = await pollStateBounded(
+          endpointUrl(config, ENDPOINTS.state),
+          args.thread_id,
+          exec?.signal,
+          { phase: 'execute' },
+        )
+        return {
+          ok: true,
+          status: 'rechecked',
+          data: { thread_id: args.thread_id, retried: false, poll },
+          summary: describeRecheck(poll, result.summary, 'execute'),
+        }
+      }
+      if (!result.ok) return result
+      return { ...result, summary: summarizeSuccess(result.status, result.data) }
     },
   })
 
   ctx.tools.register({
     name: 'langgraph_collab_stop',
     description:
-      'Terminate a collaboration run. This is a pure control-plane write: it sets force_stop on the thread and releases its pending interrupt WITHOUT resuming the graph, so it never triggers an upstream model call and cannot be blocked by a planner/reviewer timeout or a 502 from the model gateway. Use it when a run must be stopped but approving with action=stop would itself hang. Idempotent: stopping an already-stopped thread reports already_stopped instead of failing.',
+      'Terminate a collaboration run without calling any model. The backend checks whether a request is currently driving the thread: when it is not, the stop is recorded immediately and reported as stop_status=stopped; when one is in flight, it registers the stop request (in_flight: true, stop_status: requested) and the run finishes its current step at the next node boundary before persisting the stop. That in-memory stop is not durable across a backend restart. Idempotent: stopping an already-stopped thread reports already_stopped instead of failing.',
     parameters: {
       type: 'object',
       properties: {
@@ -868,9 +1055,9 @@ export function apply(ctx, config) {
         },
         reasoning_effort: {
           type: 'string',
-          enum: ['low', 'medium', 'high'],
+          enum: ['low', 'medium', 'high', ''],
           description:
-            'How much thinking a reasoning model does. Compresses thinking instead of disabling it; `low` is the usual fix for an empty response body.',
+            'How much thinking a reasoning model does (`low` is the usual fix for an empty response body). Empty string clears the setting and restores the provider default.',
         },
         disable_thinking: {
           type: 'boolean',

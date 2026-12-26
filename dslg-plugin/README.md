@@ -1,6 +1,6 @@
 # LangGraph 多模型协作（DSH 插件）
 
-把 Gemini→GPT→DeepSeek 协作服务包装成六个 Agent 工具：先规划、再审核、停在人工审批，
+把 Gemini→GPT→DeepSeek 协作服务包装成七个 Agent 工具：先规划、再审核、停在人工审批，
 决策之后才真正执行代码；执行结果由 GPT 复核并按归因自动分流（执行层偏差 → DeepSeek 修复、
 方案层缺陷 → 重规划跳过审核+审批自动返工、前提缺失 → 人工挂起），收敛后交付；
 此外还能查看与在线切换三个角色各自使用的模型、只读查看某个线程当前停在哪一步，以及
@@ -105,25 +105,31 @@
 > `human_approval`（另带 `requested_action` 字段）。插件按这两个特征把它们翻译成
 > 上面的语义标签，工具摘要会写明是哪一种。
 
+### `langgraph_collab_retry`
+
+参数：`thread_id`，可选 `message`（追加说明）。用于上一轮调用中途结束、断在**非中断节点**
+（如 `gpt_review`、`deepseek_execute`、`deepseek_fix`）的线程：从该节点重跑。
+断在人工断点或预算断点上的线程不能用它——那需要 `approve` 做决策；已结束的线程返回 409。
+
+`/retry` 与 `/approve` 共享执行互斥：线程正有请求在跑时返回 409（`code: thread_busy`）；
+两个端点互相拒绝对方的场景（`/approve` 撞到非中断节点时提示改用 `/retry`，反之亦然）。
+
 ### `langgraph_collab_stop`
 
 参数：`thread_id`，可选 `reason`（只写进状态供审计，不会发给任何模型）。
 
-**纯控制面终止**：只把 `force_stop` 写进线程并释放挂起的断点，**不恢复图执行**，
-因此不会触发任何上游模型调用。什么时候必须用它而不是 `approve` 的 `action=stop`：
+**控制面终止**，分两种情形：
 
-`/approve` 的语义是"恢复挂起的图"，恢复后图还要跑完当前节点的剩余逻辑再分流；
-如果那之前排着一次模型调用，停止就得等那次调用返回——而上游超时 502 的时候，
-恰恰是它等不到的时候（此时 `/approve` 自己也会卡在同一条超时链路上）。
-
-| 结局 | 说明 |
+| 情形 | 行为 |
 | --- | --- |
-| `already_stopped: true` | 幂等：线程此前已停，如实回显 `next` 与 `approval_stage` |
-| `released_from` | 本次释放掉的挂起节点列表；写入后 `next` 清空，线程收尾 |
-| `model_calls: 0` | 明确交代这条路径没有调过模型 |
+| 停在挂起断点 | 写入 `force_stop` 并释放断点，**不恢复图执行**，不触发任何上游模型调用。响应 `status: stopped`、`released_from`、`model_calls: 0` |
+| 请求正在执行（节点在跑） | 登记进程内停止请求，立即返回 `{force_stop: true, in_flight: true, stop_status: "requested", model_calls: 0}`；当前节点结束后由持有线程锁的一方把 `force_stop` 落盘，再按正常路由收尾 |
 
-线程没有挂起点（已跑完或正在跑）时退化为只写 `force_stop`：图内所有路由函数
-都把 `force_stop` 放在首判，正在跑的链路会在下一个节点边界收尾。
+落盘失败时如实报 `persistence_failed`（错误摘要经 `/state` 返回，不永久保留）；`already_stopped: true`
+表示幂等命中已停止的线程。
+
+> **限制**：线程锁与在途停止请求都是**进程内状态**。后端要用单个 worker 运行（`--workers 1`），
+> 重启会丢掉尚未落盘的停止请求；节点执行期间发出的停止不会中断该节点，只在节点边界生效。
 
 ### `langgraph_collab_state`
 
@@ -135,6 +141,7 @@
 | `running` | 是否还有请求正在驱动这张图。为 `true` 时 `next` 只是此刻的接缝，读不出结论 |
 | `pending_approval` | 是否停在人工断点等决策 |
 | `approval_stage` | 后端算出的阶段：`awaiting_human` / `approved` / `revision_requested` / `unknown` |
+| `stop_status` | `idle` / `requested` / `stopped` / `persistence_failed`；在途停止为 `requested`，落盘成功为 `stopped`，落盘失败带 `stop_error` 摘要 |
 | `values` | 计划、审核意见、规划与执行次数等原始状态 |
 
 **只读**：不发任何模型调用，也不恢复图执行。当 `approve` 超时或连接中断时，先读它，
@@ -152,7 +159,7 @@
 
 参数：`role`（`gemini` / `gpt` / `deepseek`），以及至少一个要改的字段：
 `name`、`provider`（`google` / `openai` / `deepseek`）、`base_url`、`api_key_env`、
-`temperature`（0~2）、`max_tokens`（正整数）、`reasoning_effort`（`low` / `medium` / `high`）、
+`temperature`（0~2）、`max_tokens`（正整数）、`reasoning_effort`（`low` / `medium` / `high`，传空串删掉该行回落 provider 默认）、
 `disable_thinking`（布尔）、`request_timeout`（秒，大于 0 且不超过 3600）。
 
 | 要点 | 说明 |
@@ -162,7 +169,7 @@
 | 生效方式 | 后端原子写回 `config.yaml` 并重建图，**后续 `/submit` 立即使用新配置**，无需重启 |
 | 新密钥变量未设置 | 只降级这一个角色（调用时报"模型未配置"），其余角色不受影响 |
 | `max_tokens < 4096` | 响应里带警告：推理模型的思考与正文共用额度，实测有思考吃掉 4093 tokens 导致正文为空的情况，建议 ≥ 8192 |
-| `reasoning_effort` | 压缩思考量而不是关掉思考；响应正文为空时先试 `low` |
+| `reasoning_effort` | 压缩思考量而不是关掉思考；响应正文为空时先试 `low`；传空串删掉该键，回落 provider 默认 |
 | `disable_thinking` | 彻底关掉思考，只在迫不得已要走 `tool_choice` 的回退路径时才该开 |
 | `request_timeout` | 该角色单次请求的超时秒数；过小会在长思考时把请求掐断 |
 
@@ -209,10 +216,10 @@ HTTP 层失败不会抛出，而是返回 `ok: false` 加原文：
 ## 自测
 
 ```bash
-# 1) schema 合法性：用 DSH 自己的 assertSupportedJsonSchema 校验六个工具
+# 1) schema 合法性：用 DSH 自己的 assertSupportedJsonSchema 校验七个工具
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_schema_check.mjs"
 
-# 2) 工具单元测试：替身 fetch，钉住 URL/方法/请求体/摘要/错误透传（56 项断言）
+# 2) 工具单元测试：替身 fetch，钉住 URL/方法/请求体/摘要/错误透传（58 项断言）
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_model_tools.mjs"
 
 # 3) 断点文案测试：三类断点的 stage/字段组合，钉住标签与可选动作提示（18 项断言）
@@ -220,6 +227,15 @@ $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_pending_labels.
 
 # 3b) 有界短轮询测试：脚本化 /state 序列，钉住三次上限、每种提前退出与假报错核查（23 项断言）
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_bounded_poll.mjs"
+
+# 3c) stop 状态标签与在途停止的如实上报（10 项断言）
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_stopped_status.mjs"
+
+# 3d) 恢复路径、门禁回显与传输失败的如实上报（30 项断言）
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_recovery_and_truth.mjs"
+
+# 3e) 审批/重规划的门禁回显（7 项断言）
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_gate_echo.mjs"
 
 # 4) 端到端：需要后台起着 backend/_plugin_e2e_server.py（脚本化假模型）
 $env:ENDPOINT="http://127.0.0.1:8031"

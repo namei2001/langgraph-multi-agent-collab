@@ -282,6 +282,21 @@ async def test_patch_low_max_tokens_warns_about_reasoning_budget(client):
     assert "推理" in warnings
 
 
+async def test_patch_can_clear_reasoning_effort(client):
+    """空串清除 reasoning_effort，回落默认思考配置；与"没传"（保持原样）区分开。"""
+    c, _, config_file = client
+    r = await c.patch("/config/models", json={"role": "gemini", "reasoning_effort": "low"})
+    assert r.status_code == 200, r.text
+    assert _disk_models(config_file)["gemini"]["reasoning_effort"] == "low"
+
+    r2 = await c.patch("/config/models", json={"role": "gemini", "reasoning_effort": ""})
+    assert r2.status_code == 200, r2.text
+    assert "reasoning_effort" not in _disk_models(config_file)["gemini"]
+    assert r2.json()["models"]["roles"]["gemini"]["reasoning_effort"] is None
+    # 没传的字段保持原样
+    assert _disk_models(config_file)["gemini"]["name"] == "gemini-4-hydrogen"
+
+
 @pytest.mark.parametrize(
     "payload,field,expect",
     [
@@ -422,6 +437,15 @@ def test_patch_text_supports_nested_values(config_file):
     reparsed = yaml.safe_load(new_text)["models"]["deepseek"]
     assert reparsed["extra_body"] == changes["extra_body"]
     assert isinstance(reparsed["extra_body"], dict)
+
+
+def test_patch_text_tolerates_inline_comment_on_models_line():
+    """``models:  # 注释`` 的行尾注释不算结构变化，改写后应原样保留。"""
+    text = "models:  # 模型配置\n  gpt:\n    name: gpt-x\n"
+    new_text = config_store.patch_role_config_text(text, "gpt", {"temperature": 0.5})
+    assert "models:  # 模型配置" in new_text
+    reparsed = yaml.safe_load(new_text)
+    assert reparsed["models"]["gpt"] == {"name": "gpt-x", "temperature": 0.5}
 
 
 def test_apply_model_patch_writes_file_and_returns_config(config_file):

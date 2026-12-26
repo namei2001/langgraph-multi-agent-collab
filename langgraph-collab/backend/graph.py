@@ -962,6 +962,22 @@ def _preflight_reset_fields() -> dict:
     }
 
 
+def _has_stale_preflight(state: CollaborationState) -> bool:
+    """state 里是否还留着上一轮的结构预检计数/快照。
+
+    retry_more 走的是"继续修同一版产物"，上一版撞过的结构预检错误码若不清掉，
+    下一轮一旦再命中同一码，停滞计数会接着旧链条往上加，把新一轮直接判成空转。
+    只在确实有旧记录时才写重置字段，避免给干净路径的输出多塞键。
+    """
+    return bool(
+        str(state.get("preflight_code") or "")
+        or int(state.get("preflight_stall", 0) or 0) > 0
+        or int(state.get("preflight_fail_streak", 0) or 0) > 0
+        or _normalize_codes(state.get("last_preflight_codes") or [])
+        or _normalize_set(state.get("last_artifact_files") or [])
+    )
+
+
 # --------------------------------------------------------------- 归因分流
 #
 # 执行后复核要回答两个问题：达标了吗（status），以及如果没达标，**该改谁**
@@ -2514,40 +2530,6 @@ def make_gpt_refine_node(
                 "summary": f"验收文件硬校验未通过：缺少 {', '.join(gate['missing'])}，已强制判 FAIL",
             })
 
-        # 结构预检硬校验：与验收文件校验同层，但治的是另一类病——
-        # 落盘前的目录/包层级不成立，沙箱根本没跑测试，模型却会把它当代码错去猜。
-        # 这里直接改判并给出结构修改条件；同一错误码连续多轮无变化时升级为人工。
-        preflight = _preflight_gate(state, preflight_stall_limit)
-        if preflight is not None:
-            revised = RevisedPlan(
-                feedback=(
-                    f"{_preflight_feedback(preflight)}\n"
-                    f"（模型自评已被结构预检改判，仅供参考：{_clip(revised.feedback, 400)}）"
-                ),
-                patches=[
-                    Patch(
-                        target="package-layout",
-                        action=(
-                            f"按预检错误码 {preflight['code']} 修正产物目录结构与 "
-                            "`__init__.py`，使目标包可被真实 import"
-                        ),
-                    )
-                ],
-                acceptance=revised.acceptance,
-                status="FAIL",
-                route_to="HUMAN" if preflight["exhausted"] else "DEEPSEEK",
-                error_type="AMBIGUOUS_INPUT" if preflight["exhausted"] else "EXECUTION_ERROR",
-                reason=preflight["summary"],
-                actionable_feedback=_preflight_feedback(preflight),
-            )
-            writer({
-                "stage": "gpt_refine",
-                "summary": (
-                    f"结构预检拦截（{preflight['code']}，连续 {preflight['stall']} 轮）："
-                    + ("已升级人工" if preflight["exhausted"] else "打回执行层修正结构")
-                ),
-            })
-
         # 归因计数器在节点内推进（路由函数保持只读，便于单测直接断言路由）。
         # 连续判"执行层问题"才累加；判定方案缺陷或通过则清零——
         # 换过方案后再失败算新一轮，不该被上一轮的计数拖去直接升级。
@@ -2602,11 +2584,11 @@ def make_gpt_refine_node(
             "review_rounds": review_round,
             "consecutive_execution_errors": consecutive_out,
             "plan_origin": plan_origin_out,
-            # 记下本轮的结构预检结论码与停滞计数，下一轮 gpt_refine 据此判断
-            # "是不是同一个结构缺陷又原地转了一圈"。空码表示本轮预检通过（或没开预检），
-            # 停滞计数随之清零。
-            "preflight_code": preflight["code"] if preflight else "",
-            "preflight_stall": preflight["stall"] if preflight else 0,
+            # 走到这里说明结构预检已通过（阻断的情况在模型调用之前就早退返回了），
+            # 写上不变量空值：下一轮 gpt_refine 据此判断"是不是同一个结构缺陷又
+            # 原地转了一圈"。
+            "preflight_code": "",
+            "preflight_stall": 0,
             # 不分码的连续计数走常规路径时同样要落：本轮通过预检就归零，
             # 否则下一轮再失败会接着旧的链条往上加，等于凭空多算好几轮。
             **streak_fields,
@@ -2954,6 +2936,8 @@ def retry_exhausted_interrupt_node(
         # 只在上限确实不够时抬高总轮次上限：state 里没有 max_total_rounds
         # 调用口径（单测直接构造的旧 state）时返回空字典，保持输出形状不变。
         out.update(_retry_more_total_fields(state, max_total_rounds, extra))
+        if _has_stale_preflight(state):
+            out.update(_preflight_reset_fields())
         out.update(gate_delta)
         if comment:
             out["human_comment"] = comment

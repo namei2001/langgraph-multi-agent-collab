@@ -18,12 +18,14 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.messages import HumanMessage
-from langgraph.errors import GraphInterrupt
+from langgraph.errors import GraphDrained, GraphInterrupt
+from langgraph.runtime import RunControl
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
@@ -169,7 +171,8 @@ class ModelPatchRequest(BaseModel):
     # 推理模型的两条思考控制开关：``reasoning_effort`` 压缩思考量（不禁用思考），
     # ``disable_thinking`` 彻底关掉思考（只在需要走 tool_choice 的回退路径时才该开）。
     # 两者都经 graph._extra_body 透传进请求体，见该函数的说明。
-    reasoning_effort: Optional[Literal["low", "medium", "high"]] = None
+    # 空串表示"清除该字段、回落默认"（与 base_url/api_key_env 的清除语义一致）。
+    reasoning_effort: Optional[Literal["low", "medium", "high", ""]] = None
     disable_thinking: Optional[bool] = None
     # 单次请求的超时（秒）。长正文输出的角色（例如规划）需要单独放宽；
     # 不设则按 graph.DEFAULT_REQUEST_TIMEOUT。
@@ -324,6 +327,28 @@ def _pending_response(thread_id: str, payloads: list[dict], gates: dict | None =
     return body
 
 
+async def _drained_response(graph, thread_id: str) -> dict:
+    """本轮在节点边界被 drain 后的响应：以持久化后的真实快照为准。
+
+    drain 之后本轮 invocation 在下一节点启动前结束，deferred stop 补写已由
+    inner task 在释放执行权之前完成。这里重读快照，让调用方看到的是落盘后的
+    ``force_stop`` 与已有产物，而不是一份执行前缓存。
+    """
+    try:
+        snapshot = await graph.aget_state({"configurable": {"thread_id": thread_id}})
+        values = getattr(snapshot, "values", None) or {}
+    except Exception:  # noqa: BLE001 - 快照读失败不影响已完成的终止
+        values = {}
+    if values:
+        return _format_done_response(values)
+    return {
+        "status": "stopped",
+        "thread_id": thread_id,
+        "force_stop": True,
+        "model_calls": 0,
+    }
+
+
 def _consume_task_exception(task: asyncio.Task) -> None:
     """把后台任务里没人 await 的异常取出来打成日志。
 
@@ -341,26 +366,148 @@ def _consume_task_exception(task: asyncio.Task) -> None:
         )
 
 
-async def _run_graph_protected(awaitable):
-    """在独立 task 里跑图，并用 ``shield`` 挡住"客户端断连"引发的外层取消。
+# ---------------------------------------------------------------- 停止信号
+#
+# 以下是**进程内**状态：进程崩溃/重启后丢失，本版本 /stop 不是 durable 命令。
 
-    为什么需要：同步端点（``/submit``、``/approve``）一次要跑完一整个节点，
-    上游模型调用可能长达数分钟。调用方（插件的 HTTP 请求）一旦先超时放弃，
-    FastAPI 会取消这个请求对应的 task，取消会一路传播到 ``graph.ainvoke``，
-    于是服务端**中途撒手**：线程既没产出也没报错，停在节点边界上，随后的
-    ``/state`` 只能看到一个 next 非空的半截态，日志里也只有调用方的
-    "fetch failed"。这正是"服务端其实还在算，客户端却说连接失败"的成因。
+#: thread_id -> stop_reason。in-flight 停止请求的进程内权威登记：只有
+#: ``thread_id in ACTIVE_TASKS`` 时才写入，由该轮 inner task 的收尾消费。
+STOP_REQUESTED: dict[str, str] = {}
+#: thread_id -> 真实 inner graph task（ainvoke / astream 所在的 task）。
+ACTIVE_TASKS: dict[str, asyncio.Task] = {}
+#: thread_id -> 本轮 inner task 使用的 RunControl。请求 drain 用。
+_ACTIVE_CONTROLS: dict[str, RunControl] = {}
+#: thread_id -> {"type","summary","at"}：deferred stop 补写失败的可观察记录。
+#: 成功补写后不保留成功记录——/state 从持久化 force_stop 推导 stopped。
+STOP_ERRORS: dict[str, dict[str, str]] = {}
 
-    ``shield`` 把内层 task 从取消中摘出来：请求被取消时外层立刻抛出
+
+def _error_summary(exc: BaseException) -> str:
+    """脱敏错误摘要：单行截断，不含 state dump。"""
+    return " ".join(str(exc).split())[:200]
+
+
+def _record_stop_error(thread_id: str, exc: BaseException) -> None:
+    record = {
+        "type": type(exc).__name__,
+        "summary": _error_summary(exc),
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+    STOP_ERRORS[thread_id] = record
+    print(
+        json.dumps(
+            {
+                "event": "stop_persistence_failed",
+                "operation": "deferred_stop_persistence",
+                "thread_id": thread_id,
+                **record,
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+
+
+async def _persist_deferred_stop(thread_id: str, graph, config: dict, reason: str) -> None:
+    """inner invocation 让出控制后，补写 stop 状态（无 as_node 的 plain update）。
+
+    本仓库锁定的 LangGraph 版本里，传 as_node 会按该节点的 writers 重算 next，
+    把待执行节点推进或清空；只有无 as_node 的写入经探针验证能原样保留 next。
+    写入前重新 aget_state，用执行结束后的真实 checkpoint 判断是否已停过。
+    """
+    try:
+        snapshot = await graph.aget_state(config)
+        values = getattr(snapshot, "values", None) or {}
+        if values.get("force_stop"):
+            return
+        await graph.aupdate_state(
+            config,
+            {
+                "force_stop": True,
+                "approval_state": "stopped",
+                "stop_reason": reason,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - 补写失败登记为可观察状态，不静默
+        _record_stop_error(thread_id, exc)
+
+
+async def _finalize_invocation(thread_id: str, graph, config: dict, token: object) -> str:
+    """inner task 收尾：仍持有执行锁时完成 deferred stop 补写，然后清理并释放。
+
+    清理顺序固定：task -> control -> stop 状态 -> 释放执行权；整个过程幂等。
+    补写与清理都不让出给别的请求：执行锁要到最后一步才释放。
+
+    返回本轮的停止收尾结果：``"none"``（没有停止请求）、``"persisted"``（补写
+    成功或已无需补写）、``"failed"``（补写失败，已登记在 ``STOP_ERRORS``）。
+    """
+    cancelled = False
+    outcome = "none"
+    try:
+        reason = STOP_REQUESTED.get(thread_id)
+        if reason is not None:
+            persist = asyncio.ensure_future(
+                _persist_deferred_stop(thread_id, graph, config, reason)
+            )
+            try:
+                await asyncio.shield(persist)
+            except asyncio.CancelledError:
+                # inner task 被取消也不能让补写半途丢掉；等它落定后再向上抛取消。
+                cancelled = True
+                await persist
+            outcome = "failed" if thread_id in STOP_ERRORS else "persisted"
+    finally:
+        ACTIVE_TASKS.pop(thread_id, None)
+        _ACTIVE_CONTROLS.pop(thread_id, None)
+        STOP_REQUESTED.pop(thread_id, None)
+        _release_thread(thread_id, token)
+    if cancelled:
+        raise asyncio.CancelledError()
+    return outcome
+
+
+async def _drive_invocation(
+    thread_id: str, graph, config: dict, invoke, control: RunControl, token: object
+):
+    try:
+        return await invoke(control)
+    finally:
+        await _finalize_invocation(thread_id, graph, config, token)
+
+
+async def _run_graph_protected(
+    thread_id: str, graph, config: dict, invoke, *, token: object
+):
+    """在独立 inner task 里跑图：执行权由 inner task 持有、收尾后释放。
+
+    ``invoke(control)`` 返回本轮 graph 调用（``graph.ainvoke(..., control=control)``）。
+    与旧版用 ``awaitable`` 的关键差别在所有权：进入本函数即接管 ``token``
+    （来自调用方的 ``_hold_thread``），交给 inner task 在收尾时释放；外层请求被
+    取消时，inner 仍照常跑到收尾并释放，外层只登记异常观察，绝不提前
+    ``_release_thread``。调用方在调用本函数后不得再自行释放该 ``token``。
+
+    ``shield`` 把内层 task 从外层取消中摘出来：请求被取消时外层立刻抛出
     ``CancelledError``（连接确实断了，如实告知），但图继续跑到下一个中断点
     或终态，checkpoint 因此总是落在一致的地方。之后调用方用 ``/state``
     就能查到真实进展，而不是面对一个悬空的线程。
     """
-    task = asyncio.ensure_future(awaitable)
+    control = RunControl()
+    coro = _drive_invocation(thread_id, graph, config, invoke, control, token)
     try:
-        return await asyncio.shield(task)
+        inner = asyncio.ensure_future(coro)
+    except BaseException:
+        # 连 inner task 都没建起来：执行权还在本函数手里，必须还回去。
+        coro.close()
+        _release_thread(thread_id, token)
+        raise
+    ACTIVE_TASKS[thread_id] = inner
+    _ACTIVE_CONTROLS[thread_id] = control
+    STOP_ERRORS.pop(thread_id, None)
+    try:
+        return await asyncio.shield(inner)
     except asyncio.CancelledError:
-        task.add_done_callback(_consume_task_exception)
+        # 外层被取消（客户端断连）或 inner 自身被取消：inner 仍负责它的收尾。
+        inner.add_done_callback(_consume_task_exception)
         raise
 
 
@@ -443,7 +590,12 @@ def _release_thread(thread_id: str, token: object | None = None) -> None:
 
 @asynccontextmanager
 async def _thread_execution(thread_id: str):
-    """独占一条线程的执行权；被占用时抛 :class:`ThreadBusy`。"""
+    """独占一条线程的执行权；被占用时抛 :class:`ThreadBusy`。
+
+    图执行端点不再使用它：执行权要由 inner graph task 持有到收尾（含 deferred
+    stop 补写）完成才释放，所以那些端点自己 ``_hold_thread`` 并把 token 交给
+    inner task。这里保留给"不驱动图、只需要独占"的调用方。
+    """
     token = await _hold_thread(thread_id)
     if token is None:
         raise ThreadBusy(thread_id)
@@ -459,14 +611,99 @@ def _reset_thread_state() -> None:
     锁表是模块级全局的：上一条用例若在异常路径上漏了释放，下一条用例的
     ``/submit`` 会莫名其妙收到 409，排查起来完全不指向真实原因。整表清空
     而不是逐个 release，是因为表里可能残留未释放的持有者记录。
+
+    同一理由一并清掉停止信号与 deferred stop 记录：它们也是进程内全局状态。
     """
     _THREAD_LOCKS.clear()
     ACTIVE_THREADS.clear()
     _THREAD_OWNERS.clear()
+    STOP_REQUESTED.clear()
+    ACTIVE_TASKS.clear()
+    _ACTIVE_CONTROLS.clear()
+    STOP_ERRORS.clear()
 
 
-async def _guarded_stream(thread_id: str, frames, *, recheck=None):
-    """持锁迭代 SSE 帧，任何出口（含客户端断开）都释放执行权。
+_STREAM_END = object()
+
+
+def _sse_error_frame(payload: dict) -> str:
+    return f"event: error\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+async def _stopped_done_frame(graph, config: dict) -> str:
+    """deferred stop 补写成功之后才发的 done 帧（status=stopped）。"""
+    reason = ""
+    result = None
+    report = None
+    try:
+        snapshot = await graph.aget_state(config)
+        values = _serialize_value(getattr(snapshot, "values", None) or {})
+        reason = values.get("stop_reason") or ""
+        fix = values.get("fix")
+        execution = values.get("execution")
+        report = fix or execution
+        result = (fix or {}).get("final_artifact") or (execution or {}).get("artifact")
+    except Exception:  # noqa: BLE001 - 快照失败不影响 stopped 这一事实
+        pass
+    payload: dict[str, Any] = {"status": "stopped", "stop_reason": reason}
+    if result is not None:
+        payload["result"] = result
+    if report is not None:
+        payload["report"] = report
+    return f"event: done\ndata: {json.dumps(payload, ensure_ascii=False, default=_json_default)}\n\n"
+
+
+async def _pump_stream(
+    thread_id: str,
+    graph,
+    config: dict,
+    frames_factory,
+    control: RunControl,
+    token: object,
+    queue: asyncio.Queue,
+) -> None:
+    """inner SSE 驱动 task：自己的帧放进队列，并承担收尾与释放执行权。
+
+    外层生成器只负责转发队列里的帧。客户端断开时外层生成器被关闭，inner task
+    不受影响：它继续跑到本轮结束，在 finally 里完成 deferred stop 补写后释放锁。
+
+   """
+    try:
+        try:
+            async for frame in frames_factory(control):
+                await queue.put(frame)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 构造/驱动阶段的兜底错误帧
+            await queue.put(
+                _sse_error_frame({"message": str(exc), "type": type(exc).__name__})
+            )
+    finally:
+        outcome = "none"
+        try:
+            outcome = await _finalize_invocation(thread_id, graph, config, token)
+        finally:
+            # 停止收尾的终帧必须在补写之后才发：补写失败时不能声称 stopped，
+            # 只能推一个可见的 error 帧（/state 同时会报 persistence_failed）。
+            if outcome == "persisted":
+                await queue.put(await _stopped_done_frame(graph, config))
+            elif outcome == "failed":
+                await queue.put(
+                    _sse_error_frame(
+                        {
+                            "message": "执行结束后补写 stop 状态失败，详情见 /state",
+                            "type": "StopPersistenceError",
+                            "code": "stop_persistence_failed",
+                        }
+                    )
+                )
+            await queue.put(_STREAM_END)
+
+
+async def _guarded_stream(
+    thread_id: str, graph, config: dict, frames_factory, *, recheck=None
+):
+    """持执行权转发 SSE 帧；执行权归 inner task，连接断开也不会提前释放。
 
     锁在生成器真正开始迭代时才取：``StreamingResponse`` 可能还没被消费就结束，
     在端点里先取锁会让那条路径把锁带走。
@@ -477,6 +714,9 @@ async def _guarded_stream(thread_id: str, frames, *, recheck=None):
     复核。复核不通过时推一个携带 ``code`` 的 error 帧后直接结束——响应头早已随
     第一次迭代发出，改不了状态码，但绝不能照样驱动图。
 
+    ``frames_factory(control)`` 返回本轮 SSE 帧生成器；RunControl 由这里创建并
+    交给 inner task，``/stop`` 通过它请求 drain。
+
     **残余标签歧义**：预检与取锁之间如果发生了别的请求，预检看到的
     ``awaiting_human``/``thread_busy`` 标签可能已经不是最新事实。它只影响已返回的
     SSE 响应里 error 帧的文案，不会让被拒绝的请求执行任何节点。
@@ -485,27 +725,38 @@ async def _guarded_stream(thread_id: str, frames, *, recheck=None):
     if token is None:
         # 端点已做过一次"是否被占用"的预检，这里只剩极窄的竞争窗口；
         # 如实推一个 error 帧，而不是静默让两条执行并存。
-        payload = json.dumps(
+        yield _sse_error_frame(
             {
                 "message": f"thread_id={thread_id} 正在执行中，已拒绝重复驱动",
                 "type": "ThreadBusy",
                 "code": "thread_busy",
-            },
-            ensure_ascii=False,
+            }
         )
-        yield f"event: error\ndata: {payload}\n\n"
         return
+    handed_off = False
     try:
         if recheck is not None:
             problem = await recheck()
             if problem is not None:
-                payload = json.dumps(problem, ensure_ascii=False)
-                yield f"event: error\ndata: {payload}\n\n"
+                yield _sse_error_frame(problem)
                 return
-        async for frame in frames:
-            yield frame
+        control = RunControl()
+        queue: asyncio.Queue = asyncio.Queue()
+        inner = asyncio.ensure_future(
+            _pump_stream(thread_id, graph, config, frames_factory, control, token, queue)
+        )
+        ACTIVE_TASKS[thread_id] = inner
+        _ACTIVE_CONTROLS[thread_id] = control
+        STOP_ERRORS.pop(thread_id, None)
+        handed_off = True
+        while True:
+            item = await queue.get()
+            if item is _STREAM_END:
+                break
+            yield item
     finally:
-        _release_thread(thread_id, token)
+        if not handed_off:
+            _release_thread(thread_id, token)
 
 
 async def _awaiting_human_response(thread_id: str, next_nodes: list[str], hint: str) -> JSONResponse:
@@ -1096,7 +1347,7 @@ def describe_models(cfg: dict) -> dict:
 def _patch_changes(req: "ModelPatchRequest") -> dict:
     """把请求体翻译成"要对 YAML 做的改动"。
 
-    ``base_url`` / ``api_key_env`` 的空串 → ``None``（删掉该行，回落默认）。
+    ``base_url`` / ``api_key_env`` / ``reasoning_effort`` 的空串 → ``None``（删掉该行，回落默认）。
     """
     changes: dict[str, Any] = {}
     if req.name is not None:
@@ -1112,7 +1363,7 @@ def _patch_changes(req: "ModelPatchRequest") -> dict:
     if req.max_tokens is not None:
         changes["max_tokens"] = req.max_tokens
     if req.reasoning_effort is not None:
-        changes["reasoning_effort"] = req.reasoning_effort
+        changes["reasoning_effort"] = req.reasoning_effort.strip() or None
     if req.disable_thinking is not None:
         changes["disable_thinking"] = req.disable_thinking
     if req.request_timeout is not None:
@@ -1251,30 +1502,45 @@ async def submit(req: SubmitRequest, request: Request):
     if precheck is not None:
         return precheck
 
-    try:
-        async with _thread_execution(req.thread_id):
-            in_lock = await _lock_scoped_conflict(request, req.thread_id, hint="/approve")
-            if in_lock is not None:
-                return in_lock
-            config = {"configurable": {"thread_id": req.thread_id}}
-            try:
-                result = await _run_graph_protected(
-                    graph.ainvoke({"messages": [HumanMessage(content=req.message)]}, config)
-                )
-            except GraphInterrupt as exc:  # 兼容抛异常的旧行为
-                return _pending_response(
-                    req.thread_id,
-                    _extract_interrupt_payloads(
-                        {"__interrupt__": _interrupts_from_exception(exc)}
-                    ),
-                )
-            except Exception as exc:  # noqa: BLE001 - 模型/网络错误要让调用方看见原因
-                return JSONResponse(
-                    status_code=502,
-                    content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
-                )
-    except ThreadBusy:
+    token = await _hold_thread(req.thread_id)
+    if token is None:
         return await _start_busy_response(request, req.thread_id)
+    handed = False
+    try:
+        in_lock = await _lock_scoped_conflict(request, req.thread_id, hint="/approve")
+        if in_lock is not None:
+            return in_lock
+        config = {"configurable": {"thread_id": req.thread_id}}
+        try:
+            handed = True
+            result = await _run_graph_protected(
+                req.thread_id,
+                graph,
+                config,
+                lambda control: graph.ainvoke(
+                    {"messages": [HumanMessage(content=req.message)]},
+                    config,
+                    control=control,
+                ),
+                token=token,
+            )
+        except GraphDrained:
+            return await _drained_response(graph, req.thread_id)
+        except GraphInterrupt as exc:  # 兼容抛异常的旧行为
+            return _pending_response(
+                req.thread_id,
+                _extract_interrupt_payloads(
+                    {"__interrupt__": _interrupts_from_exception(exc)}
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - 模型/网络错误要让调用方看见原因
+            return JSONResponse(
+                status_code=502,
+                content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
+            )
+    finally:
+        if not handed:
+            _release_thread(req.thread_id, token)
 
     payloads = _extract_interrupt_payloads(result)
     if payloads:
@@ -1334,32 +1600,45 @@ async def approve(req: ApproveRequest, request: Request):
     if req.confirm_clear:
         resume_payload["confirm_clear"] = True
 
-    try:
-        async with _thread_execution(req.thread_id):
-            # 锁内重读：锁外读到的 snapshot 只用于早拒绝，不能授权状态变更。
-            in_lock = await _pending_state(request, req.thread_id)
-            rejection = _interrupt_gate(in_lock, req.thread_id)
-            if rejection is not None:
-                return rejection
-            config = {"configurable": {"thread_id": req.thread_id}}
-            try:
-                result = await _run_graph_protected(
-                    graph.ainvoke(Command(resume=resume_payload), config)
-                )
-            except GraphInterrupt as exc:
-                return _pending_response(
-                    req.thread_id,
-                    _extract_interrupt_payloads(
-                        {"__interrupt__": _interrupts_from_exception(exc)}
-                    ),
-                )
-            except Exception as exc:  # noqa: BLE001
-                return JSONResponse(
-                    status_code=502,
-                    content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
-                )
-    except ThreadBusy:
+    token = await _hold_thread(req.thread_id)
+    if token is None:
         return _thread_busy_response(req.thread_id)
+    handed = False
+    try:
+        # 锁内重读：锁外读到的 snapshot 只用于早拒绝，不能授权状态变更。
+        in_lock = await _pending_state(request, req.thread_id)
+        rejection = _interrupt_gate(in_lock, req.thread_id)
+        if rejection is not None:
+            return rejection
+        config = {"configurable": {"thread_id": req.thread_id}}
+        try:
+            handed = True
+            result = await _run_graph_protected(
+                req.thread_id,
+                graph,
+                config,
+                lambda control: graph.ainvoke(
+                    Command(resume=resume_payload), config, control=control
+                ),
+                token=token,
+            )
+        except GraphDrained:
+            return await _drained_response(graph, req.thread_id)
+        except GraphInterrupt as exc:
+            return _pending_response(
+                req.thread_id,
+                _extract_interrupt_payloads(
+                    {"__interrupt__": _interrupts_from_exception(exc)}
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(
+                status_code=502,
+                content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
+            )
+    finally:
+        if not handed:
+            _release_thread(req.thread_id, token)
 
     payloads = _extract_interrupt_payloads(result)
     if payloads:
@@ -1394,29 +1673,42 @@ async def retry(req: RetryRequest, request: Request):
     if precheck is not None:
         return precheck
 
-    try:
-        async with _thread_execution(req.thread_id):
-            # 锁内重读并重新校验：锁外预检不能授权状态变更。
-            in_lock = await _retry_conflict(request, req.thread_id)
-            if in_lock is not None:
-                return in_lock
-            config = {"configurable": {"thread_id": req.thread_id}}
-            try:
-                result = await _run_graph_protected(graph.ainvoke(None, config))
-            except GraphInterrupt as exc:
-                return _pending_response(
-                    req.thread_id,
-                    _extract_interrupt_payloads(
-                        {"__interrupt__": _interrupts_from_exception(exc)}
-                    ),
-                )
-            except Exception as exc:  # noqa: BLE001
-                return JSONResponse(
-                    status_code=502,
-                    content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
-                )
-    except ThreadBusy:
+    token = await _hold_thread(req.thread_id)
+    if token is None:
         return _thread_busy_response(req.thread_id)
+    handed = False
+    try:
+        # 锁内重读并重新校验：锁外预检不能授权状态变更。
+        in_lock = await _retry_conflict(request, req.thread_id)
+        if in_lock is not None:
+            return in_lock
+        config = {"configurable": {"thread_id": req.thread_id}}
+        try:
+            handed = True
+            result = await _run_graph_protected(
+                req.thread_id,
+                graph,
+                config,
+                lambda control: graph.ainvoke(None, config, control=control),
+                token=token,
+            )
+        except GraphDrained:
+            return await _drained_response(graph, req.thread_id)
+        except GraphInterrupt as exc:
+            return _pending_response(
+                req.thread_id,
+                _extract_interrupt_payloads(
+                    {"__interrupt__": _interrupts_from_exception(exc)}
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(
+                status_code=502,
+                content={"status": "error", "detail": f"{type(exc).__name__}: {exc}"},
+            )
+    finally:
+        if not handed:
+            _release_thread(req.thread_id, token)
 
     payloads = _extract_interrupt_payloads(result)
     if payloads:
@@ -1426,7 +1718,7 @@ async def retry(req: RetryRequest, request: Request):
 
 @app.post("/stop")
 async def stop(req: StopRequest, request: Request):
-    """终止一条协作线程：**不经过任何上游模型调用**，只做状态写入。
+    """终止一条协作线程：**不经过任何上游模型调用**。
 
     为什么单开一条路径，而不是复用 ``/approve`` + ``action="stop"``：
 
@@ -1438,17 +1730,37 @@ async def stop(req: StopRequest, request: Request):
     实测过的现场：上游返回 ``502 OpenAITimeoutError``，此时调 ``/approve`` 去
     stop，请求自己也会卡在同一条超时链路上，停止指令等于没送到。
 
-    这里改成纯控制面写入：
-    1. ``aupdate_state`` 把 ``force_stop=True`` 写进挂起节点，``as_node`` 取当前
-       挂起的节点名，于是写入后 ``next`` 直接清空（不再有待执行的节点）；
-    2. 不调 ``ainvoke``、不 resume，因此不会触碰任何模型。
+    两条路径，按是否真有 inner graph task 区分：
 
-    若线程没有挂起点（已经跑完或在跑），退化为只写 ``force_stop``：图内所有
-    路由函数都把 ``force_stop`` 放在首判，正在跑的链路会在下一个节点边界收尾。
+    1. **in-flight**（``thread_id in ACTIVE_TASKS``）：登记进程内
+       ``STOP_REQUESTED`` 并通过本轮 ``RunControl`` 请求 drain，立即返回 200。
+       当前节点可以跑完，但下一节点不再启动；本轮结束后由 inner task 在仍持有
+       执行权时补写 ``force_stop``/``approval_state``/``stop_reason``。返回里的
+       ``force_stop: true`` 只表示"停止请求已登记"，不等于已持久化或线程已停。
+       这是**进程内**信号：进程崩溃/重启会丢失，不是 durable 命令。
+    2. **同步/idle**（没有真实 inner task，包括仅被占锁但没有图在跑的线程）：
+       纯控制面写入——有挂起点时 ``as_node`` 取挂起节点名以清空 ``next``，
+       没有挂起点时只写 ``force_stop``；写失败返回 502，不假报 stopped。
+       不调 ``ainvoke``、不 resume，因此不会触碰任何模型。
     """
     graph = _get_graph(request)
     if graph is None:
         return _graph_unavailable_response(request)
+
+    if req.thread_id in ACTIVE_TASKS:
+        # 真实 inner graph task 在跑：只登记停止请求并请求 drain，不碰 checkpoint。
+        STOP_REQUESTED[req.thread_id] = req.reason or "stop requested via /stop"
+        control = _ACTIVE_CONTROLS.get(req.thread_id)
+        if control is not None:
+            control.request_drain("stop")
+        return {
+            "thread_id": req.thread_id,
+            "status": "stop_requested",
+            "stop_status": "requested",
+            "in_flight": True,
+            "force_stop": True,
+            "model_calls": 0,
+        }
 
     config = {"configurable": {"thread_id": req.thread_id}}
     snapshot = await _pending_state(request, req.thread_id)
@@ -1499,6 +1811,7 @@ async def stop(req: StopRequest, request: Request):
     return {
         "thread_id": req.thread_id,
         "status": "stopped",
+        "stop_status": "stopped",
         "already_stopped": False,
         "released_from": next_nodes,
         "next": after_next,
@@ -1525,7 +1838,8 @@ async def get_state(thread_id: str, request: Request):
     # 现在 pending_approval 的判据收窄为"next 落在人工断点上"，由
     # _approval_stage_of 统一给出。
     approval_stage = _approval_stage_of(values, next_nodes)
-    return {
+    stop_status = _stop_status_of(thread_id, values)
+    body: dict[str, Any] = {
         "thread_id": thread_id,
         "next": next_nodes,
         # 该线程此刻是否正被某条请求驱动执行。读状态的人据此区分
@@ -1537,8 +1851,38 @@ async def get_state(thread_id: str, request: Request):
         # 去点一个并不存在的审批。想判断"还有没有未完成的活"，看 next 即可。
         "pending_approval": approval_stage == "awaiting_human",
         "approval_stage": approval_stage,
+        # 停止请求的当前状态（requested / stopped / persistence_failed / 无）。
+        # 值来自进程内登记与持久化记录，见 _stop_status_of 的优先级说明。
+        "stop_status": stop_status,
         "values": values,
     }
+    if stop_status == "persistence_failed":
+        # 脱敏摘要（类型/单行摘要/时间），不含 state dump 或密钥。
+        error = STOP_ERRORS.get(thread_id) or {}
+        body["stop_error"] = dict(error)
+    return body
+
+
+def _stop_status_of(thread_id: str, values: dict) -> str | None:
+    """导出停止状态，优先级固定（高→低）：
+
+    1. ``STOP_ERRORS`` 有记录 → ``persistence_failed``（含脱敏摘要由调用方从
+       ``STOP_ERRORS`` 读取，这里只给状态名）；
+    2. ``thread_id in ACTIVE_TASKS`` 且已登记停止请求 → ``requested``（仍在跑，
+       这是"停止已送达、等节点边界"的诚实回答）；
+    3. 没有 pending/error registry 项且持久化 ``values.force_stop`` 为真 → ``stopped``；
+    4. 否则 ``None``（没有停止语义，例如正常待审批/运行中）。
+
+    成功补写后不保留成功记录：stopped 直接从持久化的 ``force_stop`` 推导，
+    这样进程重启后依然成立。
+    """
+    if thread_id in STOP_ERRORS:
+        return "persistence_failed"
+    if thread_id in ACTIVE_TASKS and thread_id in STOP_REQUESTED:
+        return "requested"
+    if values.get("force_stop"):
+        return "stopped"
+    return None
 
 
 def _approval_stage_of(values: dict, next_nodes: list[str]) -> str:
@@ -1575,15 +1919,23 @@ def _approval_stage_of(values: dict, next_nodes: list[str]) -> str:
 # ---------------------------------------------------------------- SSE
 
 
-async def stream_graph_events(graph, graph_input: Any, thread_id: str):
+async def stream_graph_events(
+    graph, graph_input: Any, thread_id: str, control: RunControl | None = None
+):
     """把一次 astream 的 chunk 序列化为 SSE 帧。
 
     ``/stream-workflow`` 传初始输入，``/resume-workflow`` 传 ``Command(resume=...)``，
     共用同一套 ``custom`` / ``updates`` / ``interrupt`` 处理逻辑。
     中断时只发 ``interrupt``、不发 ``done``，否则客户端会误判任务已结束。
+
+    ``control`` 是本轮 RunControl；``/stop`` 通过它请求 drain 时，本次 invocation
+    会在节点边界结束并抛 ``GraphDrained``。drain 后的终态帧不在这里发：补写
+    stop 状态发生在 inner task 收尾、本生成器返回之后，由 ``_pump_stream`` 在补写
+    成功后才推 ``event: done``（status=stopped）或失败 error 帧。
     """
     config = {"configurable": {"thread_id": thread_id}}
     interrupted = False
+    drained = False
     final_values: dict = {}
     try:
         async for chunk in graph.astream(
@@ -1591,6 +1943,7 @@ async def stream_graph_events(graph, graph_input: Any, thread_id: str):
             config=config,
             stream_mode=["updates", "custom"],
             version="v2",
+            control=control,
         ):
             event_type = chunk.get("type") if isinstance(chunk, dict) else None
             data = chunk.get("data") if isinstance(chunk, dict) else None
@@ -1622,6 +1975,10 @@ async def stream_graph_events(graph, graph_input: Any, thread_id: str):
                         f"data: {json.dumps({'node': node_name, 'delta': _serialize_value(state_delta)}, ensure_ascii=False, default=_json_default)}\n\n"
                     )
 
+    except GraphDrained:
+        # drain：当前节点已跑完、下一节点未启动；stop 补写由 inner task 收尾负责。
+        drained = True
+
     except GraphInterrupt as exc:  # 兼容抛异常的旧行为
         interrupted = True
         for intr in _interrupts_from_exception(exc):
@@ -1639,7 +1996,7 @@ async def stream_graph_events(graph, graph_input: Any, thread_id: str):
         )
         return
 
-    if interrupted:
+    if interrupted or drained:
         return
 
     # 终态：把最终状态快照一并带出，客户端不必再额外查询。
@@ -1685,7 +2042,11 @@ async def stream_workflow(req: StartRequest, request: Request):
     return StreamingResponse(
         _guarded_stream(
             req.thread_id,
-            stream_graph_events(graph, initial_input, req.thread_id),
+            graph,
+            {"configurable": {"thread_id": req.thread_id}},
+            lambda control: stream_graph_events(
+                graph, initial_input, req.thread_id, control
+            ),
             recheck=_recheck,
         ),
         media_type="text/event-stream",
@@ -1719,7 +2080,11 @@ async def resume_workflow(req: ResumeRequest, request: Request):
     return StreamingResponse(
         _guarded_stream(
             req.thread_id,
-            stream_graph_events(graph, Command(resume=req.resume), req.thread_id),
+            graph,
+            {"configurable": {"thread_id": req.thread_id}},
+            lambda control: stream_graph_events(
+                graph, Command(resume=req.resume), req.thread_id, control
+            ),
             recheck=_recheck,
         ),
         media_type="text/event-stream",

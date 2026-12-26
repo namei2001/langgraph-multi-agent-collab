@@ -4,8 +4,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.13](https://img.shields.io/badge/python-3.13%20tested-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-716%20passed-brightgreen.svg)](#verification)
-[![Release](https://img.shields.io/badge/release-v1.2.0-blue.svg)](https://github.com/namei2001/langgraph-multi-agent-collab/releases/tag/v1.2.0)
+[![Tests](https://img.shields.io/badge/tests-731%20passed-brightgreen.svg)](#verification)
+[![Release](https://img.shields.io/badge/release-v1.3.0-blue.svg)](https://github.com/namei2001/langgraph-multi-agent-collab/releases/tag/v1.3.0)
 
 **Three models plan, review, and build under human supervision — and nothing is "done"
 until `pytest` actually passes inside a sandbox.**
@@ -16,7 +16,7 @@ job across three model roles that check each other, forces every artifact throug
 `pytest` run, and stops at the points where a human actually needs to decide.
 
 It ships as two pieces: a long-running FastAPI backend that runs the LangGraph workflow,
-and a DeepSeek Harness (DSH) plugin that exposes the workflow as six agent tools inside a
+and a DeepSeek Harness (DSH) plugin that exposes the workflow as seven agent tools inside a
 chat session.
 
 ---
@@ -164,6 +164,11 @@ curl http://127.0.0.1:8000/health
 any missing key without refusing to start — so `/health` reports the truth instead of the
 process dying quietly.
 
+> **Run one worker only.** Thread locks and in-flight stop requests live in process memory,
+> so start uvicorn with a single worker (`--workers 1`, the default). A stop requested while
+> a node is running is not persisted until that node finishes, and a restart drops any
+> pending stop request.
+
 ### 4. Start on login (Windows, optional)
 
 ```powershell
@@ -189,7 +194,7 @@ so a clone works from any directory. Details in
 ### 5. Install the DSH plugin
 
 From a DSH session, ask the agent to run `plugin_manager install_bundle` with this repo's
-`dslg-plugin` directory as the target. The six tools below become available immediately.
+`dslg-plugin` directory as the target. The seven tools below become available immediately.
 
 ---
 
@@ -199,10 +204,11 @@ From a DSH session, ask the agent to run `plugin_manager install_bundle` with th
 | --- | --- |
 | `langgraph_collab_submit` | Submit a task (`thread_id` + `message`). Runs until a checkpoint and returns the plan, the review, and a recommended action. |
 | `langgraph_collab_approve` | Decide at a checkpoint. Supports the eight actions below. |
-| `langgraph_collab_stop` | Terminate a run through the control plane. Sets `force_stop` and releases the pending interrupt **without** resuming the graph, so it triggers no model call and cannot be blocked by an upstream timeout. |
-| `langgraph_collab_state` | Read one thread's state without resuming it: `next`, `running`, `pending_approval`, `approval_stage` and the plan/review values. Read-only — useful for checking a thread whose `approve` call failed. |
+| `langgraph_collab_retry` | Resume a thread left mid-call on a non-interrupt work node (for example `gpt_review` or `deepseek_execute`) by re-running the pending node from the checkpoint. Not for human breakpoints. |
+| `langgraph_collab_stop` | Terminate a run through the control plane. At a pending interrupt it sets `force_stop` and releases the checkpoint without resuming the graph, so it triggers no model call. While a request is in flight the stop is registered in-process (`stop_status: requested`) and persisted at the next node boundary; a failed deferred write is reported as `persistence_failed`. |
+| `langgraph_collab_state` | Read one thread's state without resuming it: `next`, `running`, `pending_approval`, `approval_stage`, `stop_status` and the plan/review values. Read-only — useful for checking a thread whose `approve` call failed. |
 | `langgraph_collab_get_models` | Show each role's provider, model, endpoint, token budget, and whether its key is configured (**never the key itself**). |
-| `langgraph_collab_set_model` | Change one role's model fields (`name`, `provider`, `base_url`, `api_key_env`, `temperature`, `max_tokens`, `reasoning_effort`, `disable_thinking`, `request_timeout`). Writes back atomically and rebuilds the graph; the next submission picks it up. |
+| `langgraph_collab_set_model` | Change one role's model fields (`name`, `provider`, `base_url`, `api_key_env`, `temperature`, `max_tokens`, `reasoning_effort`, `disable_thinking`, `request_timeout`). `reasoning_effort: ""` clears the key and restores the provider default. Writes back atomically and rebuilds the graph; the next submission picks it up. |
 
 ### Eight approval actions
 
@@ -226,11 +232,11 @@ Field-by-field usage and phrasing for each checkpoint are in
 
 ```bash
 cd langgraph-collab/backend
-pytest -v          # 716 passed
+pytest -v          # 731 passed
 ```
 
 The suite uses fake model clients (`fakes.py`) plus real `pytest` subprocesses — no network,
-no API keys, no cost. 25 files cover routing, sandbox behaviour, structured-output parsing,
+no API keys, no cost. 26 files cover routing, sandbox behaviour, structured-output parsing,
 the HTTP layer, the model-config endpoint, the autostart scripts, and the recovery paths
 behind every checkpoint.
 
@@ -242,7 +248,7 @@ cd dslg-plugin
 # schema validity, using DSH's own assertSupportedJsonSchema
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_schema_check.mjs"
 
-# tool unit tests with a stubbed fetch (56 assertions)
+# tool unit tests with a stubbed fetch (58 assertions)
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_model_tools.mjs"
 
 # checkpoint copy for all three interrupt types (18 assertions)
@@ -250,6 +256,15 @@ $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_pending_labels.
 
 # bounded /state re-read: the three-read cap and every early exit (23 assertions)
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_bounded_poll.mjs"
+
+# stop status labels and in-flight/deferred truthfulness (10 assertions)
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_stopped_status.mjs"
+
+# recovery paths, state-gate echo and transport-failure reporting (30 assertions)
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_recovery_and_truth.mjs"
+
+# gate echo on approve/replan (7 assertions)
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_gate_echo.mjs"
 ```
 
 End-to-end scripts that need a real backend: `_e2e.mjs` (33 assertions, pairs with

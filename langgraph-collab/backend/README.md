@@ -252,8 +252,9 @@ uvicorn server:app --host 127.0.0.1 --port 8000
 | GET | `/health` | 健康检查；postgres 分支会真正探活连接池，异常返回 503 |
 | POST | `/submit` | 发起任务，跑到人工审批断点，返回 `pending_approval` 载荷 |
 | POST | `/approve` | 对断点做分级审批：`approve` / `revise_partial` / `replan_full` / `retry_more` / `stop` / `replan` / `retry` / `execute` |
-| POST | `/stop` | 纯控制面终止：只置 `force_stop` 并释放断点，**不恢复图执行**，因此不会触发任何上游模型调用 |
-| GET | `/state/{thread_id}` | 查看当前状态与待执行节点（`next`） |
+| POST | `/retry` | 从非中断节点恢复重跑（上一轮调用中途结束的线程）；拒绝人工/预算断点 |
+| POST | `/stop` | 控制面终止：停在挂起断点时置 `force_stop` 并释放断点、**不恢复图执行**、不触发模型调用；请求正在执行时登记进程内停止请求（`stop_status: requested`），在节点边界落盘，落盘失败报 `persistence_failed` |
+| GET | `/state/{thread_id}` | 查看当前状态、待执行节点（`next`）与 `stop_status`（`idle` / `requested` / `stopped` / `persistence_failed`，后两者可带 `stop_error`） |
 | POST | `/stream-workflow` | SSE 推送各阶段流转 |
 | POST | `/resume-workflow` | SSE 从断点续跑 |
 | GET | `/config/models` | 查看三个角色当前模型配置与密钥就绪状态（不含密钥内容） |
@@ -272,8 +273,17 @@ thread 不存在返回 404，已跑完返回 409，避免 `Command(resume=...)` 
   自己停在哪一版、当时有哪些门禁生效。
 - 终态响应的 `status` 是 `stopped`（附 `stop_reason`），不是 `done`；`/state` 的
   `approval_stage` 也如实报 `stopped` 而不是 `revision_requested`。
-- 与 `POST /stop` 的区别：`/stop` 是纯控制面写入、**不恢复图**，任何阶段都能用；
+- 与 `POST /stop` 的区别：`/stop` 是控制面写入、**不恢复图**，任何阶段都能用；
   `action="stop"` 走正常恢复路径，适用于停在审批断点、恢复本身不会卡在上游调用上的场景。
+
+**`POST /stop` 的完整语义**：
+
+- 线程有挂起断点时：写 `force_stop` 并释放断点，`next` 清空，响应 `released_from`、`model_calls: 0`；
+- 线程正有请求在跑时：登记进程内停止请求并立即返回 `{force_stop: true, in_flight: true, stop_status: "requested", model_calls: 0}`；由持有执行锁的请求在当前节点结束后把 `force_stop` 落盘，再按正常路由收尾（不会打断正在进行的模型调用）；
+- 落盘失败：如实记录并返回错误摘要，`/state` 的 `stop_status` 报 `persistence_failed`；
+- **线程锁与在途停止请求都是进程内状态**：后端须以单 worker 运行（`--workers 1`，默认），重启会丢掉尚未落盘的停止请求。
+
+`/retry` 与 `/approve` 共享执行互斥（线程正有请求在跑时返回 409 `code: thread_busy`），并互相拒绝对方的场景：`/approve` 撞到非中断节点时提示改用 `/retry`，`/retry` 撞到人工/预算断点时返回 409 并提示改用 `/approve`。
 
 `/submit` 遇到**同一 thread_id 还停在断点上**时返回 409：否则 LangGraph 会把新输入
 并进旧状态、原样返回上一轮的审批载荷，调用方会误以为"新任务已经规划好了"。
@@ -307,7 +317,7 @@ thread 不存在返回 404，已跑完返回 409，避免 `Command(resume=...)` 
 {"role": "gpt", "name": "gpt-6.2-sol", "max_tokens": 16384}
 ```
 
-- 只覆盖请求里显式给出的字段；`base_url` / `api_key_env` 传空串表示删掉该行回落默认值。
+- 只覆盖请求里显式给出的字段；`base_url` / `api_key_env` / `reasoning_effort` 传空串表示删掉该行回落 provider 默认值（与是否显式传 `null` 区分）。
 - 可改字段：`name`、`provider`、`base_url`、`api_key_env`、`temperature`、`max_tokens`、
   `reasoning_effort`、`disable_thinking`、`request_timeout`。
 - 写盘走**行级局部替换**（`config_store.py`），不整份 `safe_dump`，所以 `config.yaml` 里的
@@ -323,7 +333,7 @@ thread 不存在返回 404，已跑完返回 409，避免 `Command(resume=...)` 
 cd backend && pytest -v
 ```
 
-测试全部使用假模型（`fakes.py`）与真实子进程 pytest，不联网、不需要 API 密钥（共 643 例）：
+测试全部使用假模型（`fakes.py`）与真实子进程 pytest，不联网、不需要 API 密钥（共 731 例）：
 
 - `test_structured_output.py`（43）— 提示词注入、推理段落/围栏剥离、多候选 JSON 提取与截断检测、Pydantic 校验报错、空响应诊断
 - `test_sandbox.py`（59）— 产物还原（围栏/文件名标签/注释横幅/裸横幅/带 FILE 标签的横幅/标签词前置的 `文件：x.py`/RST 标题/`# path:` 路径声明/裸源码）、说明小节截断、枚举成员不被误当文件名、`# path:` 多文件切块、文件名安全、沙箱真实跑 pytest 的通过/失败/超时/跳过、无测试可跑时的"不适用"语义、回填口径、每轮落盘前清理同目录残留、`--collect-only` 证据
@@ -339,13 +349,15 @@ cd backend && pytest -v
 - `test_gate_entry_ops.py`（38）— 门禁条目级撤销与清理：`[gate:<id>]` 稳定键提取与 `gate2.1`/`gate2_1`/`gate2-1` 归一、NFKC 全角折半角与序号/前缀/引号归一、键精确→文本归一→唯一子串三级匹配、子串命中多条按未命中不猜、未命中强回显（`gate_miss` + `unmatched_gates` + 仍生效清单）、部分命中只删命中项、`clear` 缺 `confirm_clear` 不生效、列表输入经 `_gate_payload` 透传、`stop` 与门禁变更同给时先改门禁再短路、`/approve` 响应只在真碰过门禁时带 `gates`
 - `test_approval_stop.py`（13）— `human_approval` 断点 `action="stop"`：不再被 `_normalize_action` 兜底改写成 `revise_partial`、`force_stop` 置真且不触发返工模型调用、计划版本与内容不动、`active_gates` 保留、`/stop` 与 `/approve` 两条停机路径语义一致
 - `test_control_plane.py`（10）— `/stop` 纯控制面隔离：停止路径一旦触碰 `ainvoke`/`astream` 就断言失败（证明不与模型调用耦合）、幂等 `already_stopped`、404/422、`human_escalation` 可停、写入失败返 502 且不留"已停止"假象、停止不推进图、停后 `approve` 返 409
+- `test_thread_execution_lock.py`（18）— per-thread 执行互斥：`/submit`、`/approve`、`/retry`、`/stream-workflow`、`/resume-workflow` 持锁期间返回 409 `code: thread_busy`、`/stop` 不进锁、锁归属在 outer 取消时随 shield 任务保留、收尾后释放
+- `test_stop_inflight.py`（6）— 在途停止：运行中登记 `STOP_REQUESTED` 并立即返回 `stop_status: requested`、节点结束后由持有者落盘 `force_stop`、落盘失败报 `persistence_failed`、`/state` 如实回显各状态
 - `test_final_alignment.py`（14）— 字段口径、修复回写保留原始日志、提示词透传、审批路由（含规划预算耗尽转人工决策）
 - `test_convergence_fallback.py`（13）— 双条件客观收敛的优先级与兜底、超限后按最近归因选重试起点
 - `test_graph_flow.py`（20）— 真实 LangGraph 运行时的全链路、分级回环、二次中断、规划预算挂着等人工定夺、跨进程恢复
-- `test_recovery_paths.py`（28）— 人工卡点保护（`plan_origin` 的 `user_revise` 在人工未放行时不被归因改写覆盖）、规划预算断点的 execute/replan/stop 三分支与决策词归一、修复预算耗尽断点支持 `revise_partial`/`replan_full`/`replan`/`retry_more`、两个预算断点对称的 `human_comment` 审计留痕（含"穿过后一轮归因清空仍保留"）、`reasoning_effort` 透传与空正文诊断
+- `test_recovery_paths.py`（33）— 人工卡点保护（`plan_origin` 的 `user_revise` 在人工未放行时不被归因改写覆盖）、规划预算断点的 execute/replan/stop 三分支与决策词归一、修复预算耗尽断点支持 `revise_partial`/`replan_full`/`replan`/`retry_more`、两个预算断点对称的 `human_comment` 审计留痕（含"穿过后一轮归因清空仍保留"）、`reasoning_effort` 透传与空正文诊断
 - `test_server_api.py`（30）— 7 个核心端点（另有 2 个模型配置端点由 `test_models_endpoint.py` 覆盖），含 `/stop`、404/409/422/503 与 SSE 事件序列，含 `human_escalation` 挂起后的 `replan` 续跑
 - `test_models_config.py`（8）— 三个模型角色按缺失密钥独立降级（缺一个不拖死另外两个）
-- `test_models_endpoint.py`（25）— `GET`/`PATCH /config/models`：快照结构与"绝不含密钥"、单字段热更新、注释保留、跨角色隔离、非法参数 422、缺密钥单角色降级、行级改写安全网
+- `test_models_endpoint.py`（33）— `GET`/`PATCH /config/models`：快照结构与"绝不含密钥"、单字段热更新、注释保留、跨角色隔离、非法参数 422、缺密钥单角色降级、行级改写安全网、`reasoning_effort` 空串删除该键
 - `test_provider_routing.py`（19）— provider 路由、网关密钥跨角色复用、思考模式开关和 `extra_body`
 - `test_service_scripts.py`（65）— 自启动脚本的硬约束：`.cmd` 纯 ASCII、`.ps1` 带 UTF-8 BOM、路径全部由脚本自身位置推导（无写死盘符/用户名）、不含密钥、参数默认值、`RunLevel Limited` 与不限执行时限
 - `test_usage_reporter.py`（61）— token 用量统计的口径与落盘

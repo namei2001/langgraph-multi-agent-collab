@@ -4,8 +4,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.13](https://img.shields.io/badge/python-3.13%20tested-blue.svg)](https://www.python.org/downloads/)
-[![Tests](https://img.shields.io/badge/tests-716%20passed-brightgreen.svg)](#验证)
-[![Release](https://img.shields.io/badge/release-v1.2.0-blue.svg)](https://github.com/namei2001/langgraph-multi-agent-collab/releases/tag/v1.2.0)
+[![Tests](https://img.shields.io/badge/tests-731%20passed-brightgreen.svg)](#验证)
+[![Release](https://img.shields.io/badge/release-v1.3.0-blue.svg)](https://github.com/namei2001/langgraph-multi-agent-collab/releases/tag/v1.3.0)
 
 **三个模型分工规划、审核、落地，全程有人工监督——而且不落到沙箱里真跑通 `pytest`，就不算做完。**
 
@@ -13,7 +13,7 @@
 模型角色，逼每一份产物进隔离沙箱真实执行，并在真正需要人拍板的地方停下来。
 
 交付形态是两件东西：一个长期运行的 FastAPI 后端跑 LangGraph 工作流，以及一个 DSH（DeepSeek
-Harness）插件，把整条链路包装成会话里的六个 Agent 工具。
+Harness）插件，把整条链路包装成会话里的七个 Agent 工具。
 
 ---
 
@@ -150,6 +150,10 @@ curl http://127.0.0.1:8000/health
 `start.py` 先加载 `.env`（只打印变量名，从不打印值），再对缺失的密钥发出警告但**不拒绝启动**
 ——让 `/health` 如实上报，而不是进程悄悄死掉。
 
+> **请只跑单个 worker。** 线程锁与在途停止请求都保存在进程内存里，uvicorn 要用单 worker
+> （`--workers 1`，默认值）。节点运行期间发出的停止请求要等该节点结束后才落盘，重启会丢掉
+> 尚未落盘的停止请求。
+
 ### 4. 登录自启（Windows，可选）
 
 ```powershell
@@ -173,7 +177,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File service\remove-autostart.ps1
 ### 5. 装 DSH 插件
 
 在 DSH 会话里让 Agent 执行 `plugin_manager install_bundle`，target 填本仓库的 `dslg-plugin`
-目录。装好后六个工具立即可用。
+目录。装好后七个工具立即可用。
 
 ---
 
@@ -183,10 +187,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File service\remove-autostart.ps1
 | --- | --- |
 | `langgraph_collab_submit` | 提交任务（`thread_id` + `message`）。跑到断点后返回计划、审核意见与推荐动作。 |
 | `langgraph_collab_approve` | 在断点做决策，支持下面八种动作。 |
-| `langgraph_collab_stop` | 经控制面终止一次运行：写入 `force_stop` 并释放挂起的断点，**不恢复图执行**，因此不触发任何模型调用，也不会被上游超时卡住。 |
-| `langgraph_collab_state` | 只读查看一个线程的当前状态：`next`、`running`、`pending_approval`、`approval_stage` 及计划/审核值。不发模型调用，也不改动线程。 |
+| `langgraph_collab_retry` | 从**非中断节点**恢复重跑（上一轮调用中途结束的线程），例如停在 `gpt_review` 或 `deepseek_execute`。不处理人工断点。 |
+| `langgraph_collab_stop` | 经控制面终止一次运行：停在挂起断点时写入 `force_stop` 并释放断点、**不恢复图执行**、不触发模型调用；请求正在执行时登记为进程内停止请求（`stop_status: requested`），等当前节点结束再持久化，持久化失败如实报 `persistence_failed`。 |
+| `langgraph_collab_state` | 只读查看一个线程的当前状态：`next`、`running`、`pending_approval`、`approval_stage`、`stop_status` 及计划/审核值。不发模型调用，也不改动线程。 |
 | `langgraph_collab_get_models` | 查看各角色的 provider / 模型 / 端点 / token 预算 / 密钥是否就绪（**绝不含密钥内容**）。 |
-| `langgraph_collab_set_model` | 改某个角色的模型字段（`name`、`provider`、`base_url`、`api_key_env`、`temperature`、`max_tokens`、`reasoning_effort`、`disable_thinking`、`request_timeout`），原子写回并重建图；下次提交立即生效。 |
+| `langgraph_collab_set_model` | 改某个角色的模型字段（`name`、`provider`、`base_url`、`api_key_env`、`temperature`、`max_tokens`、`reasoning_effort`、`disable_thinking`、`request_timeout`）；`reasoning_effort: ""` 删除该键、回落 provider 默认值。原子写回并重建图；下次提交立即生效。 |
 
 ### 八种审批动作
 
@@ -209,11 +214,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File service\remove-autostart.ps1
 
 ```bash
 cd langgraph-collab/backend
-pytest -v          # 716 passed
+pytest -v          # 731 passed
 ```
 
 全部使用假模型客户端（`fakes.py`）加真实 `pytest` 子进程——不联网、不需要 API 密钥、不花钱。
-25 个文件覆盖路由、沙箱行为、结构化输出解析、HTTP 层、模型配置端点、自启动脚本，以及每个断点
+26 个文件覆盖路由、沙箱行为、结构化输出解析、HTTP 层、模型配置端点、自启动脚本，以及每个断点
 背后的恢复路径。
 
 插件侧校验不需要后端在线：
@@ -224,7 +229,7 @@ cd dslg-plugin
 # schema 合法性：用 DSH 自己的 assertSupportedJsonSchema
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_schema_check.mjs"
 
-# 工具单元测试：替身 fetch（56 项断言）
+# 工具单元测试：替身 fetch（58 项断言）
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_model_tools.mjs"
 
 # 三类断点的展示文案（18 项断言）
@@ -232,6 +237,15 @@ $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_pending_labels.
 
 # 有界 /state 复读：三次上限与每种提前退出（23 项断言）
 $env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_bounded_poll.mjs"
+
+# stop 状态标签与在途停止的如实上报（10 项断言）
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_stopped_status.mjs"
+
+# 恢复路径、门禁回显与传输失败的如实上报（30 项断言）
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_recovery_and_truth.mjs"
+
+# 审批/重规划的门禁回显（7 项断言）
+$env:ELECTRON_RUN_AS_NODE="1"; & $env:DSH_NODE_EXECUTABLE "_test_gate_echo.mjs"
 ```
 
 需要真后端的端到端脚本：`_e2e.mjs`（33 项断言，配 `backend/_plugin_e2e_server.py`）与
